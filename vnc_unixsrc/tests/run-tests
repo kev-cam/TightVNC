@@ -1377,8 +1377,12 @@ def clip_helper(ctx):
     return helper
 
 
-def clip_own(env, helper, selection, text, chunk=None, workdir="/tmp"):
+def clip_own(env, helper, selection, text, chunk=None, workdir=None):
+    """The helper owning SELECTION with TEXT.  Bytes go to it in a file in
+    WORKDIR, the test's own directory, which goes when the test does."""
     if isinstance(text, bytes):
+        if workdir is None:
+            raise ValueError("clip_own: bytes go in a file in the test's directory: give workdir=ctx.dir")
         fd, path = tempfile.mkstemp(dir=workdir, suffix=".clip")
         os.write(fd, text)
         os.close(fd)
@@ -1421,7 +1425,7 @@ def test_clipboard(start, ctx):
 
         # an application here copies: the client is told, and asks
         text = "copied in the VNC desktop: \u00e9\u2713".encode()
-        owners.append(clip_own(env, helper, "CLIPBOARD", text))
+        owners.append(clip_own(env, helper, "CLIPBOARD", text, workdir=ctx.dir))
         expect(c.pump(5, lambda c: last(c, "clipboard-token", lambda p: p[1] == "CLIPBOARD")),
                "no clipboard-token")
         c.send("clipboard-request", 7, "CLIPBOARD", "TARGETS")
@@ -1537,11 +1541,11 @@ def test_stock_clipboard(start, ctx):
         expect(wait_for(shown, 30, 0.5), "the xpra client did not show the window")
         time.sleep(1.0)
         text = "from the VNC desktop \u2713".encode()
-        owners.append(clip_own(srv.env(), helper, "CLIPBOARD", text))
+        owners.append(clip_own(srv.env(), helper, "CLIPBOARD", text, workdir=ctx.dir))
         got = wait_for(lambda: clip_get(env, helper, "CLIPBOARD")[1] == text, 15, 0.5)
         expect(got, "pasted on the client's display: %r" % (clip_get(env, helper, "CLIPBOARD"),))
         text2 = ("from the client's display \u00e9 " + "x" * 5000).encode()   # long: sent compressed
-        owners.append(clip_own(env, helper, "CLIPBOARD", text2))
+        owners.append(clip_own(env, helper, "CLIPBOARD", text2, workdir=ctx.dir))
         got = wait_for(lambda: clip_get(srv.env(), helper, "CLIPBOARD")[1] == text2, 15, 0.5)
         log.flush()
         expect(got, "pasted in the VNC desktop: %r; %s" % (clip_get(srv.env(), helper, "CLIPBOARD")[1][:80],
