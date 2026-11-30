@@ -180,13 +180,38 @@ mate-terminal) can stay greyed out, while Ctrl+V in a text field, a
 middle click, and the Paste of mate-terminal's right-click menu (which
 looks again each time it opens) still paste.
 
+**Choosing applications.** A client can be shown some of the desktop's
+applications instead of all of them, which is what `xpra-view --app` and
+`--choose` do (`xpra attach` is shown everything, as before). An
+application is an X client connection. The client is sent the list of the
+applications that have windows, with each one's process id (asked of the
+socket, so Xt programs have one too), command line, class, title and
+number of windows, and chooses; `xpra-view --list` only asks for the list,
+which disturbs nobody. Shown are the chosen applications' windows, their
+dialogs and menus, and a helper's: another connection with a window
+transient for one of theirs, such as a portal's file chooser. A prompt
+that names no window (pinentry, polkit) has to be chosen itself. An
+application stays listed and chosen while its connection lasts, also when
+it has no window or only minimised ones. Keys typed in a chosen window
+reach it even when a program not shown has taken the focus (they are
+dropped while one not shown holds the keyboard: a menu or a password
+prompt the client cannot see), and what a program not shown copies stays
+in the desktop, for the client's pastes too. A program without windows
+is not one of those: xclip, a clipboard manager (also with what it takes
+over from a program not shown), a program that copies before it maps its
+first window, or one that lives in the system tray. The TCP port answers
+the list to any local user, as it lets any local user take the session
+over.
+
 Not there yet: the bell, lossy encodings (windows are sent losslessly,
 LZ4 compressed), authentication on the TCP port.
 
 The code: `hw/vnc/xpra_wire.c` is the wire format (packets, rencodeplus,
 LZ4) and nothing else; `hw/vnc/xpra.c` is the server side (the clipboard is its own section: as
 the server is not an X client, it watches SetSelectionOwner,
-ConvertSelection, SendEvent and ChangeProperty on their way to the dix).
+ConvertSelection, SendEvent and ChangeProperty on their way to the dix;
+who runs each application is asked of its socket, `SO_PEERCRED`, when the
+dix's ClientStateCallback says the connection is set up).
 Both under
 `vnc_unixsrc/Xvnc/programs/Xserver`.
 
@@ -205,7 +230,12 @@ keeps a picture of every window from what it is sent, an RFB client
 fetches the framebuffer, and the two have to agree pixel for pixel. Also
 tested: typing, clicking, menus, resizing, closing, a second client taking
 over, the X server's reset, a VNC viewer across that reset, malformed
-input, a window manager, the real `xpra` client under `Xvfb`, and `make
+input, a window manager, a client that falls behind (the server is given
+a lower limit for that, through `TIGHTVNC_TEST_XPRA_BACKLOG`, which is
+for the tests only), titles in COMPOUND_TEXT, the real `xpra` client
+under `Xvfb`, choosing
+applications (with `tests/appwin.c`, built for the tests: a window, and a
+dialog and a popup on a signal), and `make
 install` followed by a session started with the installed
 `tightvncserver` script. A test
 whose programs are not installed (`xterm`, `xclock`, `xmessage`,

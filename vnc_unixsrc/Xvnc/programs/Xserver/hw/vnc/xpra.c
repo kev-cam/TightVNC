@@ -22,6 +22,12 @@
  * of it (xpraPlace).  Give the server a screen large enough for the
  * windows side by side (-geometry).  Under a window manager the windows
  * are left where they are.
+ *
+ * A client can also ask for some of the applications only (an application
+ * is an X client connection): it says "tightvnc.apps" in its hello, is
+ * sent the list of the applications that have windows ("applications"),
+ * and chooses ("select-applications").  The windows of the others are
+ * followed but not sent.
  */
 
 /*
@@ -38,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -62,7 +69,7 @@
 #include "cursorstr.h"
 #include "servermd.h"
 #include "Xatom.h"
-#include "rfb.h"
+#include "rfb.h"	/* and osdep.h: the socket of a client's connection */
 #include "input.h"
 #include "mipointer.h"
 #include "sprite.h"
@@ -73,6 +80,15 @@
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
+#endif
+
+/* who is at the other end of a unix socket: struct ucred, by another name */
+#if defined(__linux__) && defined(SO_PEERCRED)
+typedef struct {
+    pid_t pid;
+    uid_t uid;
+    gid_t gid;
+} XpraPeerCred;
 #endif
 
 extern WindowPtr *WindowTable;
@@ -94,6 +110,15 @@ extern char *desktopName;
 #define XPRA_MAX_TEXT		512
 #define XPRA_MIN_LZ4		256
 #define XPRA_MAX_CURSOR		128	/* pixels a side */
+#define XPRA_APPS_VERSION	1	/* of choosing applications: "tightvnc.apps" */
+#define XPRA_MAX_APPS		512	/* in one list */
+#define XPRA_MAX_CHOICES	1024	/* ids read from one select-applications */
+#define XPRA_MAX_TYPES		16	/* window types listed for one application */
+#define XPRA_MAX_COMMAND	512	/* bytes of a command line */
+
+/* WM_STATE: what a window manager has done with a window */
+#define XPRA_NORMAL_STATE	1
+#define XPRA_ICONIC_STATE	3
 
 typedef struct _XpraClient {
     struct _XpraClient *next;
@@ -116,12 +141,23 @@ typedef struct _XpraClient {
     unsigned long seq;		/* of the last draw packet */
     int unacked;		/* draw packets not acknowledged yet */
     CARD32 lastAck;
+    Bool apps;			/* chooses the applications shown */
+    Bool appsSent;		/* has been sent their list */
+    unsigned long appsKey;	/* what that list said of who is listed, */
+    unsigned long appsHash;	/* ...and of everything in it */
+    CARD32 appsTime;		/* when it was sent */
+    char label[200];		/* what it is, for information requests */
 } XpraClient;
 
+/*
+ * Every window that could be shown has one of these, shown or not (an
+ * application not chosen); only one that has been sent has a wid.
+ */
 typedef struct _XpraWin {
     struct _XpraWin *next;
-    int wid;			/* what the client calls it */
+    int wid;			/* what the client calls it, 0 if not sent */
     XID xid;			/* the application's window */
+    int app;			/* the id of the application it was made for */
     Bool or;			/* override redirect: a menu, a tooltip */
     int x, y, w, h;		/* on the screen */
     Bool seen;			/* by the scan in progress */
@@ -135,6 +171,35 @@ typedef struct _XpraWin {
     unsigned long metaHash;
     int parentWid;		/* what a popup was placed against */
 } XpraWin;
+
+/*
+ * An application is an X client connection, known by the client index:
+ * filled in when the connection is set up (xpraClientState), emptied when
+ * it closes.  A window whose connection was not seen (a client whose
+ * resources were kept after it left) gets one when it is first found, with
+ * nothing known of who made it.
+ */
+typedef struct {
+    int id;			/* 0: empty.  Never the same twice in a process */
+    int pid;			/* at the other end of the socket, 0: not known */
+    int uid;
+    char command[XPRA_MAX_COMMAND + 1];
+    Bool listed;		/* has had a window that could be shown */
+    Bool chosen;		/* by the UI client */
+    Bool helper;		/* has a window transient for a chosen one's */
+} XpraApp;
+
+/* what a walk of the windows found out about one application */
+typedef struct {
+    int windows;		/* shown or not, override redirect ones aside */
+    int hidden;			/* minimised, or on another workspace */
+    WindowPtr pMain;		/* its main window, NULL if none */
+    int mainRank;		/* how good a main window that is: lower is better */
+    WindowPtr pClass;		/* its first window with a WM_CLASS */
+    Atom types[XPRA_MAX_TYPES];
+    int nTypes;
+    Bool helper;
+} XpraAppInfo;
 
 Bool xpraEnabled = FALSE;
 
@@ -151,11 +216,25 @@ static Bool xpraSocketsDone = FALSE;
 
 static XpraClient *xpraClients = NULL;
 static XpraClient *xpraUI = NULL;
+/*
+ * Unsent output a client may have before it is dropped.  For the tests
+ * only, TIGHTVNC_TEST_XPRA_BACKLOG (bytes) makes it lower, never higher:
+ * read once, see xpraInit.
+ */
+static size_t xpraMaxBacklog = XPRA_MAX_BACKLOG;
 static XpraWin *xpraWins = NULL;
 static int xpraNextWid = 1;
 static int xpraFocusWid = 0;
 static int xpraButtonMask = 0;
 static time_t xpraStartTime = 0;
+
+static XpraApp xpraApps[MAXCLIENTS];	/* by client index */
+static int xpraNextAppId = 1;		/* for the life of the process */
+static char xpraInstance[17];		/* this process, in hex: made once */
+static Bool xpraAllChosen = TRUE;	/* every application is shown */
+static XpraAppInfo xpraInfo[MAXCLIENTS];	/* filled by xpraGather */
+static unsigned long xpraAppsKey;	/* of what it found: who is listed, */
+static unsigned long xpraAppsHash;	/* ...and everything the list says */
 
 static RegionRec xpraDamage;		/* changed since the last flush */
 static Bool xpraDamageValid = FALSE;
@@ -178,7 +257,7 @@ static XwArena *xpraArena = NULL;
 
 static Atom atomWM_STATE, atomWM_PROTOCOLS, atomWM_DELETE_WINDOW;
 static Atom atomNET_WM_NAME, atomUTF8_STRING, atomNET_WM_WINDOW_TYPE;
-static Atom atomNET_WM_PID;
+static Atom atomNET_WM_PID, atomTYPE_NORMAL, atomTYPE_DIALOG, atomCOMPOUND_TEXT;
 
 static void xpraSchedule(int ms);
 static void xpraClipExpire(void);
@@ -188,6 +267,8 @@ static void xpraClipRelease(void);
 extern Selection *CurrentSelections;
 extern int NumCurrentSelections;
 static void xpraCloseClient(XpraClient *c, const char *why);
+static void xpraDrop(XpraClient *c, const char *why);
+static void xpraDetach(void);
 
 
 /****************************************************************************/
@@ -230,11 +311,14 @@ xpraUseMsg(void)
 	   "                       work as before.  One Xpra client at a time: a\n"
 	   "                       new one takes over.  On the unix socket\n"
 	   "                       ~/.xpra/host-display, where \"xpra attach\n"
-	   "                       :display\" (and xpra-view) look\n");
+	   "                       :display\" (and xpra-view) look.  A client\n"
+	   "                       may choose the applications it is shown\n"
+	   "                       (xpra-view --app, --choose)\n");
     ErrorF("-xprasocket path       the same, on this unix socket\n");
     ErrorF("-xpraport port         the same, on this TCP port of the "
 	   "loopback\n"
-	   "                       interface (no authentication: tunnel it)\n");
+	   "                       interface (no authentication: tunnel it;\n"
+	   "                       any local user can connect)\n");
 }
 
 
@@ -283,7 +367,11 @@ xpraBegin(const char *type)
     xwPutStr(&xpraPkt, type);
 }
 
-/* finish the packet in xpraPkt and queue it */
+/*
+ * Finish the packet in xpraPkt and queue it.  A client that cannot take
+ * it is only dropped here: callers go on using the window records they
+ * hold, so what the UI client had goes later (xpraDetach).
+ */
 static void
 xpraSend(XpraClient *c)
 {
@@ -293,11 +381,11 @@ xpraSend(XpraClient *c)
     if (c->dead || c->closing)
 	return;
     if (xpraPkt.failed) {
-	xpraCloseClient(c, "out of memory");
+	xpraDrop(c, "out of memory");
 	return;
     }
-    if (c->out.len - c->outPos + xpraPkt.len > XPRA_MAX_BACKLOG) {
-	xpraCloseClient(c, "the client does not read what it is sent");
+    if (c->out.len - c->outPos + xpraPkt.len > xpraMaxBacklog) {
+	xpraDrop(c, "the client does not read what it is sent");
 	return;
     }
     xwPutHeader(header, XW_FLAG_RENCODEPLUS | XW_FLAG_FLUSH, 0, 0,
@@ -306,7 +394,7 @@ xpraSend(XpraClient *c)
     xwBufAppend(&c->out, xpraPkt.data, xpraPkt.len);
     if (c->out.failed) {
 	c->outPos = 0;
-	xpraCloseClient(c, "out of memory");
+	xpraDrop(c, "out of memory");
     }
 }
 
@@ -375,39 +463,252 @@ xpraValidUtf8(const unsigned char *s, size_t n)
 }
 
 /*
+ * Where to cut text of len bytes to at most max: not inside a character
+ * of UTF-8 (a character is four bytes at most, so text that is not UTF-8
+ * loses three bytes more at worst).
+ */
+static size_t
+xpraUtf8Cut(const unsigned char *s, size_t len, size_t max)
+{
+    int k;
+
+    if (len <= max)
+	return len;
+    for (k = 0; k < 3 && max > 0 && (s[max] & 0xc0) == 0x80; k++)
+	max--;
+    return max;
+}
+
+/* the character at s, of valid UTF-8; its length in *len */
+static unsigned long
+xpraUtf8Char(const unsigned char *s, size_t *len)
+{
+    if (s[0] < 0x80) {
+	*len = 1;
+	return s[0];
+    }
+    if (s[0] < 0xe0) {
+	*len = 2;
+	return (unsigned long)(s[0] & 0x1f) << 6 | (s[1] & 0x3f);
+    }
+    if (s[0] < 0xf0) {
+	*len = 3;
+	return (unsigned long)(s[0] & 0x0f) << 12 |
+	    (unsigned long)(s[1] & 0x3f) << 6 | (s[2] & 0x3f);
+    }
+    *len = 4;
+    return (unsigned long)(s[0] & 0x07) << 18 |
+	(unsigned long)(s[1] & 0x3f) << 12 |
+	(unsigned long)(s[2] & 0x3f) << 6 | (s[3] & 0x3f);
+}
+
+/* how long a character of UTF-8 starting with this byte is, 0 if none does */
+static size_t
+xpraUtf8Len(unsigned char c)
+{
+    if (c < 0x80)
+	return 1;
+    if (c >= 0xc2 && c <= 0xdf)
+	return 2;
+    if (c >= 0xe0 && c <= 0xef)
+	return 3;
+    return c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+}
+
+/*
+ * A character as UTF-8 at out, a control character (C0, DEL, C1) as a
+ * space: nobody wants those in a title.  Its length, at most four bytes.
+ */
+static size_t
+xpraPutChar(unsigned char *out, unsigned long u)
+{
+    if (u < 0x20 || (u >= 0x7f && u < 0xa0))
+	u = ' ';
+    if (u < 0x80) {
+	out[0] = (unsigned char)u;
+	return 1;
+    }
+    if (u < 0x800) {
+	out[0] = (unsigned char)(0xc0 | u >> 6);
+	out[1] = (unsigned char)(0x80 | (u & 0x3f));
+	return 2;
+    }
+    if (u < 0x10000) {
+	out[0] = (unsigned char)(0xe0 | u >> 12);
+	out[1] = (unsigned char)(0x80 | (u >> 6 & 0x3f));
+	out[2] = (unsigned char)(0x80 | (u & 0x3f));
+	return 3;
+    }
+    out[0] = (unsigned char)(0xf0 | u >> 18);
+    out[1] = (unsigned char)(0x80 | (u >> 12 & 0x3f));
+    out[2] = (unsigned char)(0x80 | (u >> 6 & 0x3f));
+    out[3] = (unsigned char)(0x80 | (u & 0x3f));
+    return 4;
+}
+
+/*
  * A string from a window property.  The client refuses a packet with a
  * string that is not UTF-8, so text that is not valid is taken to be
- * ISO 8859-1, which any bytes are.
+ * ISO 8859-1, which any bytes are.  Control characters become spaces.
  */
 
 static void
 xpraPutText(XwBuf *b, const unsigned char *s, size_t n)
 {
     unsigned char tmp[2 * XPRA_MAX_TEXT];
-    size_t i, len = 0;
+    size_t i, k, len = 0;
+
+    while (n > 0 && s[n - 1] == 0)
+	n--;
+    /* cut where a character ends, or long UTF-8 would not be valid */
+    n = xpraUtf8Cut(s, n, XPRA_MAX_TEXT);
+    if (xpraValidUtf8(s, n)) {
+	/* no longer than it was: a control character is one byte or two */
+	for (i = 0; i < n; i += k)
+	    len += xpraPutChar(tmp + len, xpraUtf8Char(s + i, &k));
+    } else {
+	for (i = 0; i < n; i++)
+	    len += xpraPutChar(tmp + len, s[i]);
+    }
+    xwPutStrN(b, (const char *)tmp, len);
+}
+
+/* what is in G0 (bytes 0x21-0x7e) or G1 (0xa0-0xff) of compound text */
+#define XPRA_CT_ASCII		0
+#define XPRA_CT_LATIN1		1	/* the right half of ISO 8859-1 */
+#define XPRA_CT_CYRILLIC	2	/* the right half of ISO 8859-5 */
+#define XPRA_CT_OTHER		3	/* another set: a byte a character */
+#define XPRA_CT_WIDE		4	/* a set of 94 x 94: two bytes */
+
+/* a character of the right half of ISO 8859-5 */
+static unsigned long
+xpraCyrillic(unsigned char c)
+{
+    switch (c) {
+    case 0xa0:				/* no-break space */
+    case 0xad:				/* soft hyphen */
+	return c;
+    case 0xf0:
+	return 0x2116;			/* numero sign */
+    case 0xfd:
+	return 0xa7;			/* section sign */
+    default:
+	return c + 0x360UL;		/* the letters, from U+0401 */
+    }
+}
+
+/*
+ * COMPOUND_TEXT, which Xt and Motif programs put in WM_NAME for a title
+ * that is not ISO 8859-1: ISO 2022, where escape sequences say which
+ * character set the bytes that follow are in.  Read are ISO 8859-1 (the
+ * set it starts with, so text with no escape sequence is ISO 8859-1),
+ * ISO 8859-5, and segments of UTF-8 (ESC % G ... ESC % @, which Xlib uses
+ * for what no set has); a character of any other set is a "?" (two bytes
+ * of a set of 94 x 94, as the CJK ones are).  Control characters become
+ * spaces.
+ */
+static void
+xpraPutCompoundText(XwBuf *b, const unsigned char *s, size_t n)
+{
+    unsigned char out[2 * XPRA_MAX_TEXT + 4];
+    size_t i = 0, len = 0, k;
+    int g0 = XPRA_CT_ASCII, g1 = XPRA_CT_LATIN1, set;
+    Bool utf8 = FALSE;
 
     while (n > 0 && s[n - 1] == 0)
 	n--;
     if (n > XPRA_MAX_TEXT)
 	n = XPRA_MAX_TEXT;
-    if (xpraValidUtf8(s, n)) {
-	/* the cut may have fallen inside a character */
-	xwPutStrN(b, (const char *)s, n);
-	return;
-    }
-    for (i = 0; i < n; i++) {
+    while (i < n && len <= 2 * XPRA_MAX_TEXT - 4) {
 	unsigned char c = s[i];
+	unsigned long u = '?';
 
-	if (c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0))
-	    c = ' ';
-	if (c < 0x80) {
-	    tmp[len++] = c;
-	} else {
-	    tmp[len++] = (unsigned char)(0xc0 | (c >> 6));
-	    tmp[len++] = (unsigned char)(0x80 | (c & 0x3f));
+	if (c == 0x1b) {
+	    /* ESC, intermediate bytes (0x20-0x2f), a final byte */
+	    const unsigned char *mid = s + i + 1;
+	    size_t m = 0;
+	    unsigned char f;
+
+	    while (i + 1 + m < n && mid[m] >= 0x20 && mid[m] <= 0x2f)
+		m++;
+	    if (i + 1 + m >= n)
+		break;			/* cut short */
+	    f = mid[m];
+	    i += 2 + m;
+	    if (m == 1 && mid[0] == '%') {
+		if (f == 'G' || f == '@')
+		    utf8 = f == 'G';
+	    } else if (utf8) {
+		/* nothing but ESC % @ ends a segment of UTF-8 */
+	    } else if (m == 1 && mid[0] == '(') {
+		g0 = f == 'B' ? XPRA_CT_ASCII : XPRA_CT_OTHER;
+	    } else if (m == 1 && mid[0] == ')') {
+		g1 = XPRA_CT_OTHER;
+	    } else if (m == 1 && mid[0] == '-') {
+		g1 = f == 'A' ? XPRA_CT_LATIN1 : f == 'L' ? XPRA_CT_CYRILLIC :
+		    XPRA_CT_OTHER;
+	    } else if (mid[0] == '$' && (m == 1 || (m == 2 && mid[1] == '('))) {
+		g0 = XPRA_CT_WIDE;
+	    } else if (m == 2 && mid[0] == '$' && mid[1] == ')') {
+		g1 = XPRA_CT_WIDE;
+	    } else if (m == 2 && mid[0] == '%' && mid[1] == '/') {
+		/*
+		 * A segment in an encoding of its own: two bytes of length,
+		 * the encoding's name up to STX, the text.  A "?" for each
+		 * character, when the final byte says how long they are.
+		 */
+		size_t end, width = 0;
+
+		if (f >= '1' && f <= '4')
+		    width = (size_t)(f - '0');
+		if (i + 2 > n)
+		    break;
+		end = (size_t)(s[i] & 0x7f) << 7 | (s[i + 1] & 0x7f);
+		i += 2;
+		end = end < n - i ? i + end : n;
+		while (i < end && s[i] != 0x02)
+		    i++;
+		k = i < end ? end - i - 1 : 0;
+		k = width ? k / width : k > 0;
+		while (k-- > 0 && len < 2 * XPRA_MAX_TEXT)
+		    out[len++] = '?';
+		i = end;
+	    }
+	    continue;
 	}
+	if (utf8) {
+	    k = xpraUtf8Len(c);
+	    if (k == 1)
+		u = c;
+	    else if (k && k <= n - i && xpraValidUtf8(s + i, k))
+		u = xpraUtf8Char(s + i, &k);
+	    else
+		k = 1;			/* not UTF-8: a "?" */
+	    i += k;
+	} else if (c == 0x9b) {
+	    /* CSI: which way the text goes, left out */
+	    for (i++; i < n && s[i] >= 0x20 && s[i] <= 0x3f; i++)
+		;
+	    i++;
+	    continue;
+	} else if (c <= 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0)) {
+	    u = c;			/* a space, or a control character */
+	    i++;
+	} else {
+	    set = c < 0x80 ? g0 : g1;
+	    i++;
+	    if (set == XPRA_CT_ASCII || set == XPRA_CT_LATIN1)
+		u = c;
+	    else if (set == XPRA_CT_CYRILLIC)
+		u = xpraCyrillic(c);
+	    else if (set == XPRA_CT_WIDE && i < n &&
+		     (s[i] & 0x80) == (c & 0x80) &&
+		     (s[i] & 0x7f) > 0x20 && (s[i] & 0x7f) < 0x7f)
+		i++;			/* the second byte of the character */
+	}
+	len += xpraPutChar(out + len, u);
     }
-    xwPutStrN(b, (const char *)tmp, len);
+    xwPutStrN(b, (const char *)out, len);
 }
 
 
@@ -446,13 +747,16 @@ xpraProp32(WindowPtr pWin, Atom name, long *count)
     return (CARD32 *)p->data;
 }
 
+/* a window the client has been told of: one not sent has no wid for it */
 static XpraWin *
 xpraFindWin(int wid)
 {
     XpraWin *win;
 
+    if (wid <= 0)
+	return NULL;
     for (win = xpraWins; win; win = win->next) {
-	if (win->wid == wid)
+	if (win->wid == wid && win->sent)
 	    return win;
     }
     return NULL;
@@ -512,6 +816,21 @@ xpraAppWindow(WindowPtr pTop)
     return pApp ? pApp : pTop;
 }
 
+/* the same search as xpraFindState, viewable or not */
+static WindowPtr
+xpraFindStateAny(WindowPtr pWin, int depth)
+{
+    WindowPtr pChild, pFound;
+
+    for (pChild = pWin->firstChild; pChild; pChild = pChild->nextSib) {
+	if (xpraProp(pChild, atomWM_STATE))
+	    return pChild;
+	if (depth > 0 && (pFound = xpraFindStateAny(pChild, depth - 1)))
+	    return pFound;
+    }
+    return NULL;
+}
+
 /* is a window manager running? */
 static ClientPtr
 xpraWMClient(void)
@@ -526,6 +845,62 @@ xpraWMClient(void)
     return NULL;
 }
 
+/*
+ * The window shared for a top level, or NULL if there is none: viewable,
+ * at least 2x2 (not the 1x1 windows toolkits keep for themselves) and not
+ * wholly off the screen.  Under a window manager, an application's top
+ * level (popups aside) is marked with WM_STATE, or has a window that is:
+ * one that has neither is a frame the window manager has mapped before the
+ * application's window in it, or a window of the window manager's own -
+ * no application's.  Nothing is changed: information requests ask this
+ * too.
+ */
+static WindowPtr
+xpraShareable(WindowPtr pTop)
+{
+    WindowPtr pApp;
+    int x, y, w, h;
+
+    if (!pTop->viewable)
+	return NULL;
+    pApp = xpraAppWindow(pTop);
+    if (pApp == pTop && !pTop->overrideRedirect &&
+	!xpraProp(pTop, atomWM_STATE) && xpraWMClient())
+	return NULL;
+    x = pApp->drawable.x;
+    y = pApp->drawable.y;
+    w = pApp->drawable.width;
+    h = pApp->drawable.height;
+    if (w < 2 || h < 2 || x >= rfbScreen.width || y >= rfbScreen.height ||
+	x + w <= 0 || y + h <= 0)
+	return NULL;
+    /* the server's own windows belong to no application */
+    if (CLIENT_ID(pApp->drawable.id) == 0)
+	return NULL;
+    return pApp;
+}
+
+/*
+ * A window of an application under a top level that is not viewable but
+ * that the window manager has (WM_STATE Normal or Iconic): minimised, or
+ * on another workspace.
+ */
+static WindowPtr
+xpraHidden(WindowPtr pTop)
+{
+    WindowPtr pWin = xpraProp(pTop, atomWM_STATE) ? pTop :
+	xpraFindStateAny(pTop, 3);
+    CARD32 *v;
+    long n;
+
+    if (!pWin || pWin->viewable || CLIENT_ID(pWin->drawable.id) == 0)
+	return NULL;
+    v = xpraProp32(pWin, atomWM_STATE, &n);
+    if (!v || (v[0] != XPRA_NORMAL_STATE && v[0] != XPRA_ICONIC_STATE))
+	return NULL;
+    return pWin;
+}
+
 static unsigned long
 xpraHash(unsigned long h, const void *data, size_t n)
 {
@@ -534,6 +909,232 @@ xpraHash(unsigned long h, const void *data, size_t n)
     while (n--)
 	h = (h ^ *p++) * 16777619UL;
     return h;
+}
+
+
+/****************************************************************************/
+/* applications */
+
+/* the application a window belongs to (its creator), NULL if not known */
+static XpraApp *
+xpraAppAt(WindowPtr pWin)
+{
+    int i = CLIENT_ID(pWin->drawable.id);
+
+    if (i <= 0 || i >= MAXCLIENTS || !xpraApps[i].id)
+	return NULL;
+    return &xpraApps[i];
+}
+
+/*
+ * The same, for a window about to be listed or shown: one whose connection
+ * was not seen gets an application now, with nothing known of it.  The
+ * server's own windows belong to none.
+ */
+static XpraApp *
+xpraAppOf(WindowPtr pWin)
+{
+    int i = CLIENT_ID(pWin->drawable.id);
+    XpraApp *app;
+
+    if (i <= 0 || i >= MAXCLIENTS)
+	return NULL;
+    app = &xpraApps[i];
+    if (!app->id) {
+	memset(app, 0, sizeof(*app));
+	app->id = xpraNextAppId++;
+	app->uid = -1;
+    }
+    return app;
+}
+
+/* are an application's windows sent to the UI client */
+static Bool
+xpraChosenApp(XpraApp *app)
+{
+    return xpraAllChosen || (app && (app->chosen || app->helper));
+}
+
+/*
+ * Is the connection with this client index an application with windows
+ * (listed), now: a scan marks one listed, but a window can be newer than
+ * the last scan - mapped, and the selection taken, in one go.  It is
+ * looked for here then, as xpraGather does.
+ */
+static Bool
+xpraListedNow(int i)
+{
+    XpraApp *app;
+    WindowPtr pTop, pWin;
+
+    if (i <= 0 || i >= MAXCLIENTS || !xpraApps[i].id)
+	return FALSE;
+    app = &xpraApps[i];
+    for (pTop = WindowTable[0]->firstChild; pTop && !app->listed;
+	 pTop = pTop->nextSib) {
+	if ((pWin = xpraShareable(pTop)) && CLIENT_ID(pWin->drawable.id) == i)
+	    app->listed = TRUE;
+	else if ((pWin = xpraHidden(pTop)) && CLIENT_ID(pWin->drawable.id) == i)
+	    app->listed = TRUE;
+    }
+    return app->listed;
+}
+
+static void
+xpraHostName(char *host, size_t size)
+{
+    host[0] = '\0';
+    gethostname(host, size - 1);
+    host[size - 1] = '\0';
+}
+
+/* does a window say it is from this machine (or say nothing) */
+static Bool
+xpraLocalMachine(WindowPtr pWin)
+{
+    PropertyPtr p = xpraProp(pWin, XA_WM_CLIENT_MACHINE);
+    char host[256];
+    size_t n;
+
+    if (!p || p->format != 8 || !p->data || p->size <= 0)
+	return TRUE;
+    n = (size_t)p->size;
+    while (n > 0 && ((char *)p->data)[n - 1] == '\0')
+	n--;
+    xpraHostName(host, sizeof(host));
+    return (n == strlen(host) && strncasecmp((char *)p->data, host, n) == 0) ||
+	(n == 9 && strncasecmp((char *)p->data, "localhost", 9) == 0);
+}
+
+/*
+ * The process a window's application is: the one at the other end of its
+ * connection, else (a TCP connection) the window's _NET_WM_PID if the
+ * window is from this machine.  0 if not known.
+ */
+static int
+xpraWindowPid(XpraApp *app, WindowPtr pWin)
+{
+    CARD32 *v;
+    long n;
+
+    if (app && app->pid > 0)
+	return app->pid;
+    if (!pWin)
+	return 0;
+    v = xpraProp32(pWin, atomNET_WM_PID, &n);
+    if (v && v[0] > 0 && v[0] < 0x7fffffff && xpraLocalMachine(pWin))
+	return (int)v[0];
+    return 0;
+}
+
+/*
+ * A process's command line: its arguments with a space between, at most
+ * XPRA_MAX_COMMAND bytes, cut where a character ends; "" if it cannot be
+ * read.
+ */
+static void
+xpraReadCommand(int pid, char *command)
+{
+    char path[64], buf[XPRA_MAX_COMMAND + 2];
+    size_t got = 0, i;
+    int fd;
+
+    command[0] = '\0';
+    sprintf(path, "/proc/%d/cmdline", pid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+	return;
+    /* a byte more than is kept: then it is known whether there is more */
+    while (got < sizeof(buf) - 1) {
+	ssize_t n = read(fd, buf + got, sizeof(buf) - 1 - got);
+
+	if (n < 0 && errno == EINTR)
+	    continue;
+	if (n <= 0)
+	    break;
+	got += (size_t)n;
+    }
+    close(fd);
+    while (got > 0 && buf[got - 1] == '\0')
+	got--;
+    got = xpraUtf8Cut((unsigned char *)buf, got, XPRA_MAX_COMMAND);
+    for (i = 0; i < got; i++) {
+	if (buf[i] == '\0')
+	    buf[i] = ' ';
+    }
+    memcpy(command, buf, got);
+    command[got] = '\0';
+}
+
+/*
+ * A connection has been set up: a new application.  Who it is, is asked
+ * of the socket now (later the connection may have gone), the command
+ * line read now (while the process is certainly there).  For a TCP
+ * connection Linux gives no pid.
+ */
+static void
+xpraAppConnected(ClientPtr client)
+{
+    XpraApp *app = &xpraApps[client->index];
+    OsCommPtr oc = (OsCommPtr)client->osPrivate;
+
+    memset(app, 0, sizeof(*app));
+    app->id = xpraNextAppId++;
+    app->uid = -1;
+#if defined(__linux__) && defined(SO_PEERCRED)
+    if (oc && oc->fd >= 0) {
+	XpraPeerCred cred;
+	socklen_t len = sizeof(cred);
+
+	if (getsockopt(oc->fd, SOL_SOCKET, SO_PEERCRED, (char *)&cred,
+		       &len) == 0 && len >= sizeof(cred) && cred.pid > 0) {
+	    app->pid = (int)cred.pid;
+	    app->uid = (int)cred.uid;
+	}
+    }
+#endif
+    if (app->pid > 0)
+	xpraReadCommand(app->pid, app->command);
+}
+
+/*
+ * The dix's ClientStateCallback.  Only when the connection is running is
+ * its socket (osPrivate) there to be asked; otherwise the application is
+ * only forgotten - nothing else, for this is also called from inside the
+ * handling of an Xpra packet (close-window: CloseDownClient).
+ */
+static void
+xpraClientState(CallbackListPtr *list, pointer data, pointer arg)
+{
+    ClientPtr client = ((NewClientInfoRec *)arg)->client;
+
+    if (!client || client->index <= 0 || client->index >= MAXCLIENTS)
+	return;
+    switch (client->clientState) {
+    case ClientStateRunning:
+	xpraAppConnected(client);
+	break;
+    case ClientStateInitial:
+    case ClientStateRetained:
+    case ClientStateGone:
+	memset(&xpraApps[client->index], 0, sizeof(XpraApp));
+	break;
+    default:
+	break;
+    }
+}
+
+/* a new UI client, or none: nothing is chosen (or everything is) */
+static void
+xpraChooseNone(Bool all)
+{
+    int i;
+
+    for (i = 0; i < MAXCLIENTS; i++) {
+	xpraApps[i].chosen = FALSE;
+	xpraApps[i].helper = FALSE;
+    }
+    xpraAllChosen = all;
 }
 
 /* changes when anything xpraPutMetadata reads does */
@@ -551,6 +1152,8 @@ xpraMetaHash(WindowPtr pApp)
     unsigned long h = 2166136261UL;
     PropertyPtr p;
     unsigned int i;
+    XpraApp *app = xpraAppOf(pApp);
+    int who[2];
 
     for (i = 0; i < sizeof(names) / sizeof(names[0]) + N_FIXED; i++) {
 	Atom a = i < N_FIXED ? fixed[i] : *names[i - N_FIXED];
@@ -560,18 +1163,24 @@ xpraMetaHash(WindowPtr pApp)
 	    h = xpraHash(h, p->data, (size_t)p->size * (p->format / 8));
 	h = xpraHash(h, &i, sizeof(i));
     }
-    return h;
+    /* the metadata names the application, and its pid */
+    who[0] = app ? app->id : 0;
+    who[1] = app ? app->pid : 0;
+    return xpraHash(h, who, sizeof(who));
 }
 
 /*
  * What a popup is placed against: the window it names, or the top-most
- * shared window it lies over, or the one with the focus.
+ * shared window it lies over, or the one with the focus.  Its own
+ * application's windows come first: one it lies over, the one with the
+ * focus, the top-most; only if it has none, any other's.
  */
 
 static XpraWin *
 xpraParentOf(XpraWin *win, WindowPtr pApp)
 {
-    XpraWin *other, *best = NULL;
+    XpraWin *other, *ownFocus = NULL, *ownTop = NULL;
+    XpraWin *anyOver = NULL, *anyFocus = NULL;
     WindowPtr pOther, pSib;
     CARD32 *v;
     long n;
@@ -591,18 +1200,120 @@ xpraParentOf(XpraWin *win, WindowPtr pApp)
 
     /* from the top of the stack down: the first one under the popup */
     for (pSib = WindowTable[0]->firstChild; pSib; pSib = pSib->nextSib) {
+	Bool over;
+
 	if (!pSib->viewable)
 	    continue;
 	other = xpraFindXid(xpraAppWindow(pSib)->drawable.id);
 	if (!other || other == win || !other->sent)
 	    continue;
-	if (win->x < other->x + other->w && win->x + win->w > other->x &&
-	    win->y < other->y + other->h && win->y + win->h > other->y)
-	    return other;
-	if (!best && other->wid == xpraFocusWid)
-	    best = other;
+	over = win->x < other->x + other->w && win->x + win->w > other->x &&
+	    win->y < other->y + other->h && win->y + win->h > other->y;
+	if (other->app == win->app) {
+	    if (over)
+		return other;
+	    if (!ownFocus && other->wid == xpraFocusWid)
+		ownFocus = other;
+	    if (!ownTop && !other->or)
+		ownTop = other;
+	} else {
+	    if (over && !anyOver)
+		anyOver = other;
+	    if (!anyFocus && other->wid == xpraFocusWid)
+		anyFocus = other;
+	}
     }
-    return best;
+    if (ownFocus)
+	return ownFocus;
+    if (ownTop)
+	return ownTop;
+    return anyOver ? anyOver : anyFocus;
+}
+
+/*
+ * A window's title, "" if it has none: _NET_WM_NAME (UTF-8), else
+ * WM_NAME, in the type it says - STRING (ISO 8859-1, if often UTF-8 in
+ * fact) or COMPOUND_TEXT.
+ */
+static void
+xpraPutTitle(XwBuf *b, WindowPtr pWin)
+{
+    PropertyPtr p = xpraProp(pWin, atomNET_WM_NAME);
+
+    if (!p || p->format != 8)
+	p = xpraProp(pWin, XA_WM_NAME);
+    if (!p || p->format != 8 || !p->data || p->size <= 0)
+	xwPutStr(b, "");
+    else if (p->type == atomCOMPOUND_TEXT)
+	xpraPutCompoundText(b, (unsigned char *)p->data, (size_t)p->size);
+    else
+	xpraPutText(b, (unsigned char *)p->data, (size_t)p->size);
+}
+
+/* WM_CLASS, if the window has one */
+static PropertyPtr
+xpraClassProp(WindowPtr pWin)
+{
+    PropertyPtr p = xpraProp(pWin, XA_WM_CLASS);
+
+    return p && p->format == 8 && p->data && p->size > 1 ? p : NULL;
+}
+
+/* [instance, class] */
+static void
+xpraPutClass(XwBuf *b, PropertyPtr p)
+{
+    const unsigned char *s = (unsigned char *)p->data;
+    size_t len = (size_t)p->size, first = 0;
+
+    while (first < len && s[first])
+	first++;
+    xwListOpen(b);
+    xpraPutText(b, s, first);
+    if (first + 1 < len)
+	xpraPutText(b, s + first + 1, len - first - 1);
+    else
+	xwPutStr(b, "");
+    xwClose(b);
+}
+
+/* the machine a window's application runs on: this one if it does not say */
+static void
+xpraPutMachine(XwBuf *b, WindowPtr pWin)
+{
+    PropertyPtr p = pWin ? xpraProp(pWin, XA_WM_CLIENT_MACHINE) : NULL;
+    char host[256];
+
+    if (p && p->format == 8 && p->data && p->size > 0) {
+	xpraPutText(b, (unsigned char *)p->data, (size_t)p->size);
+    } else {
+	xpraHostName(host, sizeof(host));
+	xpraPutText(b, (unsigned char *)host, strlen(host));
+    }
+}
+
+/*
+ * A window's types from _NET_WM_WINDOW_TYPE, at most 8: when it gives
+ * none, NORMAL, or DIALOG for a transient that is not a popup.
+ */
+static int
+xpraWindowTypes(WindowPtr pWin, Bool or, Atom *types)
+{
+    CARD32 *v;
+    long n, i;
+    int k = 0;
+
+    v = xpraProp32(pWin, atomNET_WM_WINDOW_TYPE, &n);
+    for (i = 0; v && i < n && i < 8; i++) {
+	char *name = NameForAtom(v[i]);
+
+	if (name && strncmp(name, "_NET_WM_WINDOW_TYPE_", 20) == 0 && name[20])
+	    types[k++] = v[i];
+    }
+    if (k == 0)
+	types[k++] = xpraProp(pWin, XA_WM_TRANSIENT_FOR) && !or ?
+	    atomTYPE_DIALOG : atomTYPE_NORMAL;
+    return k;
 }
 
 /* the dictionary describing a window */
@@ -611,76 +1322,47 @@ xpraPutMetadata(XwBuf *b, XpraWin *win, WindowPtr pApp)
 {
     PropertyPtr p;
     CARD32 *v;
-    long n, i;
+    long n;
     XpraWin *parent;
+    XpraApp *app = xpraAppOf(pApp);
     int maxw = rfbScreen.width, maxh = rfbScreen.height;
-    Bool typed = FALSE;
+    Atom types[8];
+    int i, nTypes, pid;
 
     xwDictOpen(b);
     xwKeyInt(b, "xid", (long long)win->xid);
 
-    p = xpraProp(pApp, atomNET_WM_NAME);
-    if (!p || p->format != 8)
-	p = xpraProp(pApp, XA_WM_NAME);
     xwPutStr(b, "title");
-    if (p && p->format == 8 && p->data && p->size > 0)
-	xpraPutText(b, (unsigned char *)p->data, (size_t)p->size);
-    else
-	xwPutStr(b, "");
+    xpraPutTitle(b, pApp);
 
-    p = xpraProp(pApp, XA_WM_CLASS);
-    if (p && p->format == 8 && p->data && p->size > 1) {
-	const unsigned char *s = (unsigned char *)p->data;
-	size_t len = (size_t)p->size, first = 0;
-
-	while (first < len && s[first])
-	    first++;
+    if ((p = xpraClassProp(pApp))) {
 	xwPutStr(b, "class-instance");
-	xwListOpen(b);
-	xpraPutText(b, s, first);
-	if (first + 1 < len)
-	    xpraPutText(b, s + first + 1, len - first - 1);
-	else
-	    xwPutStr(b, "");
-	xwClose(b);
+	xpraPutClass(b, p);
     }
 
     xwPutStr(b, "window-type");
     xwListOpen(b);
-    v = xpraProp32(pApp, atomNET_WM_WINDOW_TYPE, &n);
-    for (i = 0; v && i < n && i < 8; i++) {
-	char *name = NameForAtom(v[i]);
-
-	if (name && strncmp(name, "_NET_WM_WINDOW_TYPE_", 20) == 0 && name[20]) {
-	    xwPutStr(b, name + 20);
-	    typed = TRUE;
-	}
-    }
-    if (!typed)
-	xwPutStr(b, xpraProp(pApp, XA_WM_TRANSIENT_FOR) && !win->or ?
-		 "DIALOG" : "NORMAL");
+    nTypes = xpraWindowTypes(pApp, win->or, types);
+    for (i = 0; i < nTypes; i++)
+	xwPutStr(b, NameForAtom(types[i]) + 20);
     xwClose(b);
 
     if (win->or)
 	xwKeyBool(b, "override-redirect", 1);
 
+    /* who made it: its application, the process (what stock xpra means) */
+    if (app)
+	xwKeyInt(b, "tightvnc.app", app->id);
+    pid = xpraWindowPid(app, pApp);
+    if (pid > 0)
+	xwKeyInt(b, "pid", pid);
     v = xpraProp32(pApp, atomNET_WM_PID, &n);
     if (v)
-	xwKeyInt(b, "pid", (long long)v[0]);
+	xwKeyInt(b, "wm-pid", (long long)v[0]);
 
     /* the machine the application runs on: clients put it in the title */
-    p = xpraProp(pApp, XA_WM_CLIENT_MACHINE);
     xwPutStr(b, "client-machine");
-    if (p && p->format == 8 && p->data && p->size > 0) {
-	xpraPutText(b, (unsigned char *)p->data, (size_t)p->size);
-    } else {
-	char host[256];
-
-	host[0] = '\0';
-	gethostname(host, sizeof(host) - 1);
-	host[sizeof(host) - 1] = '\0';
-	xpraPutText(b, (unsigned char *)host, strlen(host));
-    }
+    xpraPutMachine(b, pApp);
 
     parent = xpraParentOf(win, pApp);
     win->parentWid = parent ? parent->wid : 0;
@@ -808,6 +1490,32 @@ xpraForgetAll(void)
 	xpraForget(xpraWins);
 }
 
+/*
+ * A window sent whose application is no longer chosen: the client is told
+ * it has gone, we keep following it.  If it is chosen again it comes with
+ * a new wid.
+ */
+static void
+xpraUnsend(XpraWin *win)
+{
+    if (xpraUI) {
+	xpraBegin("lost-window");
+	xwPutInt(&xpraPkt, win->wid);
+	xpraSend(xpraUI);
+    }
+    if (xpraFocusWid == win->wid)
+	xpraFocusWid = 0;
+    win->wid = 0;
+    win->sent = FALSE;
+    win->mapped = FALSE;
+    win->refresh = FALSE;
+    win->haveClientPos = FALSE;
+    win->cx = win->cy = win->cw = win->ch = 0;
+    win->quietUntil = 0;
+    win->metaHash = 0;
+    win->parentWid = 0;
+}
+
 /* the rectangle a top level window takes up, border included */
 static void
 xpraOuterBox(WindowPtr pTop, BoxPtr box)
@@ -917,10 +1625,240 @@ xpraPlace(WindowPtr pTop)
     ConfigureWindow(pTop, CWX | CWY, vlist, serverClient);
 }
 
+/****************************************************************************/
+/* what the applications have */
+
+/* a window's types, to the distinct ones of its application */
+static void
+xpraAddTypes(XpraAppInfo *in, WindowPtr pWin)
+{
+    Atom types[8];
+    int n = xpraWindowTypes(pWin, FALSE, types), i, j;
+
+    for (i = 0; i < n; i++) {
+	for (j = 0; j < in->nTypes && in->types[j] != types[i]; j++)
+	    ;
+	if (j == in->nTypes && in->nTypes < XPRA_MAX_TYPES)
+	    in->types[in->nTypes++] = types[i];
+    }
+}
+
+/*
+ * A window of an application: the main window is the first (by XID) of
+ * the best rank there is - 0 one that could be shown, not a popup or
+ * transient; 1 any that could be shown; 2 a hidden one.
+ */
+static void
+xpraConsider(XpraAppInfo *in, WindowPtr pWin, int rank)
+{
+    if (!in->pMain || rank < in->mainRank ||
+	(rank == in->mainRank && pWin->drawable.id < in->pMain->drawable.id)) {
+	in->pMain = pWin;
+	in->mainRank = rank;
+    }
+    if (xpraClassProp(pWin) &&
+	(!in->pClass || pWin->drawable.id < in->pClass->drawable.id))
+	in->pClass = pWin;
+}
+
+/*
+ * Is a window transient for a window of an application chosen by the UI
+ * client (or for the top level one is in): then its application helps
+ * that one (a file chooser, a plug-in's dialog) and is shown with it.
+ * Chosen directly: one helper does not bring in another.
+ */
+static Bool
+xpraTransientForChosen(WindowPtr pWin)
+{
+    CARD32 *v;
+    long n;
+    WindowPtr pFor;
+    XpraApp *app;
+
+    v = xpraProp32(pWin, XA_WM_TRANSIENT_FOR, &n);
+    if (!v || !(pFor = xpraLookup(v[0])) || !pFor->parent)
+	return FALSE;
+    if ((app = xpraAppAt(pFor)) && app->chosen)
+	return TRUE;
+    app = xpraAppAt(xpraAppWindow(xpraTopLevel(pFor)));
+    return app && app->chosen;
+}
+
+/*
+ * What the applications have: the windows that could be shown
+ * (xpraShareable), the hidden ones (xpraHidden).  An application with
+ * either is listed from then on, until its connection closes.  This fills
+ * in xpraInfo, and the hashes of what a list of the applications would
+ * say: xpraAppsKey changes when one comes or goes or what is chosen
+ * changes, xpraAppsHash when anything in the list does.  It moves nothing
+ * and makes no records: information requests walk this too.
+ */
+static void
+xpraGather(void)
+{
+    WindowPtr pTop, pWin;
+    XpraApp *app;
+    XpraAppInfo *in;
+    unsigned long shown = 0, hidden = 0, h;
+    int i;
+
+    memset(xpraInfo, 0, sizeof(xpraInfo));
+    for (pTop = WindowTable[0]->firstChild; pTop; pTop = pTop->nextSib) {
+	if ((pWin = xpraShareable(pTop)) && (app = xpraAppOf(pWin))) {
+	    Bool or = pTop->overrideRedirect;
+	    Bool transient = xpraProp(pWin, XA_WM_TRANSIENT_FOR) != NULL;
+	    unsigned long item[5];
+
+	    in = &xpraInfo[CLIENT_ID(pWin->drawable.id)];
+	    app->listed = TRUE;
+	    if (!or) {
+		in->windows++;
+		xpraAddTypes(in, pWin);
+	    }
+	    xpraConsider(in, pWin, !or && !transient ? 0 : 1);
+	    if (!xpraAllChosen && !app->chosen && xpraTransientForChosen(pWin))
+		in->helper = TRUE;
+	    /* added up, so that the order of the windows does not count */
+	    item[0] = pWin->drawable.id;
+	    item[1] = (unsigned long)app->id;
+	    item[2] = or;
+	    item[3] = transient;
+	    item[4] = xpraMetaHash(pWin);
+	    shown += xpraHash(2166136261UL, item, sizeof(item));
+	}
+	if ((pWin = xpraHidden(pTop)) && (app = xpraAppOf(pWin))) {
+	    unsigned long item[3];
+
+	    in = &xpraInfo[CLIENT_ID(pWin->drawable.id)];
+	    app->listed = TRUE;
+	    in->hidden++;
+	    xpraAddTypes(in, pWin);
+	    xpraConsider(in, pWin, 2);
+	    item[0] = pWin->drawable.id;
+	    item[1] = (unsigned long)app->id;
+	    item[2] = xpraMetaHash(pWin);
+	    hidden += xpraHash(2166136261UL, item, sizeof(item));
+	}
+    }
+
+    h = xpraHash(2166136261UL, &xpraAllChosen, sizeof(xpraAllChosen));
+    for (i = 1; i < MAXCLIENTS; i++) {
+	int item[3];
+
+	app = &xpraApps[i];
+	if (!app->id || !app->listed)
+	    continue;
+	item[0] = app->id;
+	item[1] = app->chosen;
+	item[2] = xpraAllChosen || app->chosen || xpraInfo[i].helper;
+	h = xpraHash(h, item, sizeof(item));
+    }
+    xpraAppsKey = h;
+    h = xpraHash(h, &shown, sizeof(shown));
+    xpraAppsHash = xpraHash(h, &hidden, sizeof(hidden));
+}
+
+/* one application, as a dictionary: from what xpraGather found */
+static void
+xpraPutApp(XwBuf *b, int i, Bool info)
+{
+    XpraApp *app = &xpraApps[i];
+    XpraAppInfo *in = &xpraInfo[i];
+    Bool shown = xpraAllChosen || app->chosen || in->helper;
+    int k;
+
+    xwDictOpen(b);
+    xwKeyInt(b, "id", app->id);
+    xwKeyInt(b, "pid", xpraWindowPid(app, in->pMain));
+    xwPutStr(b, "command");
+    xpraPutText(b, (unsigned char *)app->command, strlen(app->command));
+    if (in->pClass) {
+	xwPutStr(b, "class-instance");
+	xpraPutClass(b, xpraClassProp(in->pClass));
+    }
+    xwPutStr(b, "title");
+    if (in->pMain)
+	xpraPutTitle(b, in->pMain);
+    else
+	xwPutStr(b, "");
+    xwKeyInt(b, "windows", in->windows);
+    xwKeyInt(b, "hidden", in->hidden);
+    xwPutStr(b, "window-types");
+    xwListOpen(b);
+    for (k = 0; k < in->nTypes; k++)
+	xwPutStr(b, NameForAtom(in->types[k]) + 20);
+    xwClose(b);
+    xwPutStr(b, "client-machine");
+    xpraPutMachine(b, in->pMain);
+    if (info) {
+	/* the one asking chooses nothing; what the UI client is sent */
+	xwKeyBool(b, "selected", 0);
+	xwKeyBool(b, "relayed", xpraUI && !xpraUI->dead && !xpraUI->closing &&
+		  shown);
+    } else {
+	xwKeyBool(b, "selected", shown);
+    }
+    xwClose(b);
+}
+
+/* the applications listed, as a list by id */
+static void
+xpraPutApps(XwBuf *b, Bool info)
+{
+    int order[MAXCLIENTS], n = 0, i, j;
+
+    for (i = 1; i < MAXCLIENTS; i++) {
+	if (!xpraApps[i].id || !xpraApps[i].listed)
+	    continue;
+	for (j = n; j > 0 && xpraApps[order[j - 1]].id > xpraApps[i].id; j--)
+	    order[j] = order[j - 1];
+	order[j] = i;
+	n++;
+    }
+    xwListOpen(b);
+    for (j = 0; j < n && j < XPRA_MAX_APPS; j++)
+	xpraPutApp(b, order[j], info);
+    xwClose(b);
+}
+
+/*
+ * The list of applications to a UI client that chooses them: after its
+ * startup-complete, then whenever it changes - at once when an
+ * application comes or goes or what is chosen changes, for titles and
+ * numbers of windows once in XPRA_IDLE_MS at most.  Never to a client
+ * that is behind with its output: when it has caught up.  From what the
+ * last xpraGather found.
+ */
+static void
+xpraSendApps(XpraClient *c, Bool first)
+{
+    CARD32 now = GetTimeInMillis();
+
+    if (!c->apps || c->dead || c->closing)
+	return;
+    if (!first) {
+	if (!c->appsSent)
+	    return;
+	if (xpraAppsKey == c->appsKey && (xpraAppsHash == c->appsHash ||
+					  (int)(now - c->appsTime) < XPRA_IDLE_MS))
+	    return;
+	if (c->out.len - c->outPos > XPRA_BAND_BYTES)
+	    return;
+    }
+    xpraBegin("applications");
+    xpraPutApps(&xpraPkt, FALSE);
+    xpraSend(c);
+    c->appsSent = TRUE;
+    c->appsKey = xpraAppsKey;
+    c->appsHash = xpraAppsHash;
+    c->appsTime = now;
+}
+
 /*
  * Compare the top level windows with what the client has been told:
  * announce the new ones, take back the ones that have gone, report
- * changes of size, place and title.
+ * changes of size, place and title.  Every window that could be shown has
+ * a record; only those of the applications chosen are sent.
  */
 
 static void
@@ -931,41 +1869,61 @@ xpraScan(void)
     XpraWin *win, *next;
     CARD32 now = GetTimeInMillis();
     Bool bare = xpraWMClient() == NULL;
+    int i;
 
-    if (!c)
+    if (!c || c->dead)
 	return;
+
+    /*
+     * A new window, or a new size: it may be in the way of another.  Chosen
+     * or not: a window is placed once, not again at every scan.
+     */
+    for (pTop = WindowTable[0]->lastChild; bare && pTop; pTop = pTop->prevSib) {
+	XpraApp *app;
+
+	if (!xpraPlaced(pTop, NULL))
+	    continue;
+	pApp = xpraAppWindow(pTop);
+	win = xpraFindXid(pApp->drawable.id);
+	app = xpraAppAt(pApp);
+	if (!win || !app || win->app != app->id ||
+	    (int)pApp->drawable.width != win->w ||
+	    (int)pApp->drawable.height != win->h)
+	    xpraPlace(pTop);
+    }
+
+    /* who is listed, and who is a helper */
+    xpraGather();
+    for (i = 0; i < MAXCLIENTS; i++)
+	xpraApps[i].helper = xpraApps[i].id && xpraInfo[i].helper;
+
     for (win = xpraWins; win; win = win->next)
 	win->seen = FALSE;
 
     /* from the bottom up, so that a popup comes after what it is over */
     for (pTop = WindowTable[0]->lastChild; pTop; pTop = pTop->prevSib) {
+	XpraApp *app;
 	int x, y, w, h;
 
-	if (!pTop->viewable)
+	if (!(pApp = xpraShareable(pTop)) || !(app = xpraAppOf(pApp)))
 	    continue;
-	pApp = xpraAppWindow(pTop);
-	w = pApp->drawable.width;
-	h = pApp->drawable.height;
-	/* a new window, or a new size: it may be in the way of another */
-	if (bare && xpraPlaced(pTop, NULL)) {
-	    win = xpraFindXid(pApp->drawable.id);
-	    if (!win || !win->sent || w != win->w || h != win->h)
-		xpraPlace(pTop);
-	}
 	x = pApp->drawable.x;
 	y = pApp->drawable.y;
-	/* not the 1x1 and off-screen windows toolkits keep for themselves */
-	if (w < 2 || h < 2 || x >= rfbScreen.width || y >= rfbScreen.height ||
-	    x + w <= 0 || y + h <= 0)
-	    continue;
+	w = pApp->drawable.width;
+	h = pApp->drawable.height;
 
 	win = xpraFindXid(pApp->drawable.id);
+	if (win && win->app != app->id) {
+	    /* the XID again, from a later connection: another window */
+	    xpraForget(win);
+	    win = NULL;
+	}
 	if (!win) {
 	    win = (XpraWin *)calloc(1, sizeof(XpraWin));
 	    if (!win)
 		continue;
-	    win->wid = xpraNextWid++;
 	    win->xid = pApp->drawable.id;
+	    win->app = app->id;
 	    win->or = pTop->overrideRedirect;
 	    win->x = x;
 	    win->y = y;
@@ -976,11 +1934,22 @@ xpraScan(void)
 	}
 	win->seen = TRUE;
 
+	if (!xpraChosenApp(app)) {
+	    /* not to be shown: taken back if it was, followed all the same */
+	    if (win->sent)
+		xpraUnsend(win);
+	    win->x = x;
+	    win->y = y;
+	    win->w = w;
+	    win->h = h;
+	    continue;
+	}
 	if (!win->sent) {
 	    win->x = x;
 	    win->y = y;
 	    win->w = w;
 	    win->h = h;
+	    win->wid = xpraNextWid++;
 	    xpraAnnounce(c, win, pApp);
 	    continue;
 	}
@@ -1043,6 +2012,8 @@ xpraScan(void)
 	if (!win->seen)
 	    xpraForget(win);
     }
+
+    xpraSendApps(c, FALSE);
 }
 
 
@@ -1398,6 +2369,8 @@ xpraTimerCallback(OsTimerPtr timer, CARD32 now, pointer arg)
 	    xpraWrite(xpraUI);
     }
     more = xpraFlush();
+    /* a UI client dropped in there: nothing holds a window record now */
+    xpraDetach();
     xpraBusy = FALSE;
     if (xpraTimerSet)			/* set again from in there */
 	return 0;
@@ -1440,6 +2413,13 @@ xpraAddDamage(ScreenPtr pScreen, RegionPtr pRegion)
 /****************************************************************************/
 /* what the client asks for */
 
+/* a menu or the like: a popup of an application that is shown */
+static Bool
+xpraMenu(WindowPtr pTop)
+{
+    return pTop->overrideRedirect && xpraChosenApp(xpraAppAt(pTop));
+}
+
 static void
 xpraRaise(WindowPtr pWin)
 {
@@ -1447,9 +2427,13 @@ xpraRaise(WindowPtr pWin)
     ClientPtr wm = xpraWMClient();
     XID vlist[1];
 
-    /* leave it be if only menus and the like are above it */
+    /*
+     * Leave it be if only menus and the like are above it.  A window of
+     * an application not shown, popup or not, is no reason: it would be in
+     * the way of what the client is shown.
+     */
     for (pSib = pTop->prevSib; pSib; pSib = pSib->prevSib) {
-	if (pSib->viewable && !pSib->overrideRedirect)
+	if (pSib->viewable && !xpraMenu(pSib))
 	    break;
     }
     if (!pSib)
@@ -1549,30 +2533,53 @@ xpraHandleClose(XwValue *p)
     CloseDownClient(owner);
 }
 
+/* give a window sent the keyboard: FALSE if it cannot have it */
+static Bool
+xpraGiveFocus(XpraWin *win)
+{
+    WindowPtr pWin;
+
+    if (!win || win->or || !(pWin = xpraLookup(win->xid)) || !pWin->viewable)
+	return FALSE;
+    xpraFocusWid = win->wid;
+    xpraRaise(pWin);
+    SetInputFocus(serverClient, inputInfo.keyboard, win->xid,
+		  RevertToPointerRoot, CurrentTime, FALSE);
+    return TRUE;
+}
+
 static void
 xpraHandleFocus(XwValue *p)
 {
     int wid = (int)xwInt(xwItem(p, 1), 0);
-    XpraWin *win = xpraFindWin(wid);
-    WindowPtr pWin;
 
-    if (!win || win->or || !(pWin = xpraLookup(win->xid)) || !pWin->viewable) {
-	if (wid <= 0) {
-	    /* the user has gone elsewhere: no key stays down */
-	    xpraFocusWid = 0;
-	    KbdReleaseAllKeys();
-	}
-	return;
+    if (!xpraGiveFocus(xpraFindWin(wid)) && wid <= 0) {
+	/* the user has gone elsewhere: no key stays down */
+	xpraFocusWid = 0;
+	KbdReleaseAllKeys();
     }
-    xpraFocusWid = wid;
-    xpraRaise(pWin);
-    SetInputFocus(serverClient, inputInfo.keyboard, win->xid,
-		  RevertToPointerRoot, CurrentTime, FALSE);
+}
+
+/* is the keyboard's focus in a window of an application that is shown */
+static Bool
+xpraFocusShown(void)
+{
+    WindowPtr pFocus = inputInfo.keyboard->focus ?
+	inputInfo.keyboard->focus->win : NoneWin;
+
+    if (pFocus == NoneWin || pFocus == PointerRootWin ||
+	pFocus == FollowKeyboardWin || !pFocus->parent)
+	return FALSE;
+    return xpraChosenApp(xpraAppAt(xpraAppWindow(xpraTopLevel(pFocus))));
 }
 
 /*
  * The position is [x, y] on the client's screen and, from clients that
  * know where in the window it is, [x, y, in-window x, in-window y].
+ * Clicks, unlike keys, go through while an application not shown holds
+ * the pointer: a click outside it is what closes a menu nobody can see,
+ * where dropping the press (and passing the release) would keep it open,
+ * or choose one of its items.
  */
 
 static void
@@ -1620,7 +2627,32 @@ xpraHandlePointer(XwValue *widv, XwValue *pos, int button, Bool pressed)
     xpraSchedule(XPRA_DEFER_MS);
 }
 
-/* key-action: wid, key name, pressed, modifiers, keysym, text, keycode, group */
+/*
+ * Does an application not shown hold the keyboard (a menu it has open, a
+ * password prompt): then every key goes to it, wherever the focus is.
+ */
+static Bool
+xpraKeyboardElsewhere(void)
+{
+    GrabPtr grab = inputInfo.keyboard ? inputInfo.keyboard->grab : NULL;
+    int i;
+
+    if (xpraAllChosen || !grab)
+	return FALSE;
+    i = CLIENT_ID(grab->resource);
+    return xpraListedNow(i) && !xpraChosenApp(&xpraApps[i]);
+}
+
+/*
+ * key-action: wid, key name, pressed, modifiers, keysym, text, keycode,
+ * group.  Keys go where the X server's focus is.  When only some
+ * applications are shown, another may have taken the focus (one just
+ * started, under a window manager that gives it new windows): then the
+ * window the key was typed in gets it back first.  A key pressed in no
+ * window shown, or that would reach no window shown, or while an
+ * application not shown holds the keyboard, is dropped; a key let go
+ * always goes through, or it would stay down.
+ */
 static void
 xpraHandleKey(XwValue *p)
 {
@@ -1629,7 +2661,72 @@ xpraHandleKey(XwValue *p)
 
     if (keysym <= 0 || keysym > 0x1fffffff)
 	return;
+    if (!xpraAllChosen && pressed) {
+	XpraWin *win = xpraFindWin((int)xwInt(xwItem(p, 1), 0));
+
+	if (!win || xpraKeyboardElsewhere())
+	    return;
+	if (!xpraFocusShown()) {
+	    /* a popup's keys: to the window it belongs to */
+	    if (win->or)
+		win = xpraFindWin(win->parentWid);
+	    if (!xpraGiveFocus(win))
+		return;
+	}
+    }
     KbdAddEvent(pressed, (KeySym)keysym, NULL);
+}
+
+/*
+ * select-applications: what the UI client is to be shown, in place of
+ * what it was - a list of application ids (integers from 1; the first
+ * XPRA_MAX_CHOICES items are read, ids of applications not listed are
+ * passed over), or "all": every application, those to come as well.
+ * Anything else is not a choice, and changes nothing.  The windows
+ * follow at the next scan, the new list with them.
+ */
+static void
+xpraHandleSelect(XpraClient *c, XwValue *p)
+{
+    XwValue *what = xwItem(p, 1), *v;
+    Bool want[MAXCLIENTS], all, changed;
+    int i, n;
+
+    if (!c->apps || !what)
+	return;
+    memset(want, 0, sizeof(want));
+    if (what->type == XW_STR || what->type == XW_BYTES) {
+	if (!xwIsStr(what, "all"))
+	    return;
+	all = TRUE;
+    } else if (what->type == XW_LIST) {
+	all = FALSE;
+	for (v = what->first, n = 0; v && n < XPRA_MAX_CHOICES; v = v->next, n++) {
+	    /* an integer: not a boolean, not a number with a fraction */
+	    if (v->type != XW_INT || v->i < 1)
+		continue;
+	    for (i = 1; i < MAXCLIENTS; i++) {
+		if (xpraApps[i].id && xpraApps[i].id == v->i &&
+		    xpraApps[i].listed)
+		    want[i] = TRUE;
+	    }
+	}
+    } else {
+	return;
+    }
+
+    changed = all != xpraAllChosen;
+    for (i = 1; i < MAXCLIENTS; i++) {
+	if (xpraApps[i].chosen != want[i]) {
+	    xpraApps[i].chosen = want[i];
+	    /* while everything is shown, who is chosen makes no difference */
+	    if (!all)
+		changed = TRUE;
+	}
+    }
+    xpraAllChosen = all;
+    if (changed)
+	xpraSchedule(1);
 }
 
 /****************************************************************************/
@@ -1855,7 +2952,8 @@ xpraClipAnswer(ClientPtr client, xConvertSelectionReq *req, int sel)
 	return;
     }
     name = NameForAtom(req->target);
-    if (req->target == atomMULTIPLE || !name || !xpraUI || !xpraClipOn) {
+    if (req->target == atomMULTIPLE || !name || !xpraUI || xpraUI->dead ||
+	!xpraClipOn) {
 	xpraClipNotifyApp(client, req->requestor, sel, req->target, None,
 			  req->time);
 	return;
@@ -1971,6 +3069,24 @@ xpraClipContents(XwValue *p)
     xpraClipNotifyApp(w->client, w->requestor, w->sel, w->target,
 		      ok ? w->property : None, w->time);
     free(w);
+}
+
+/*
+ * May the client have what this connection holds of a selection - hear
+ * that it took one, be given its contents when pasting: when its
+ * application is shown, or it is not one with windows (xclip, a clipboard
+ * manager; also a program that copies before it has a window, or that
+ * never maps one, living in the system tray).  What an application the
+ * client is not shown copies stays here.
+ */
+static Bool
+xpraClipFrom(ClientPtr client)
+{
+    if (xpraAllChosen || !client || client->index <= 0 ||
+	client->index >= MAXCLIENTS)
+	return TRUE;
+    return !xpraListedNow(client->index) ||
+	xpraChosenApp(&xpraApps[client->index]);
 }
 
 /* an application here took a selection: the client takes it there */
@@ -2142,7 +3258,12 @@ xpraClipFinish(Bool ok, Atom type, int format, const unsigned char *data,
     xpraClipStartFetch();
 }
 
-/* ask the owner of the first fetch's selection to put it on our window */
+/*
+ * Ask the owner of the first fetch's selection to put it on our window.
+ * Not an application the client is not shown: the client may hold the
+ * selection from a token of an owner before, but what this one copied is
+ * not for it.
+ */
 static void
 xpraClipStartFetch(void)
 {
@@ -2153,7 +3274,8 @@ xpraClipStartFetch(void)
     while ((f = xpraClipFetches) && !f->started) {
 	entry = xpraSelEntry(xpraSelAtom[f->sel]);
 	if (!entry || entry->window == None || !entry->client ||
-	    entry->window == xpraSelWinId || !xpraClipWindow()) {
+	    entry->window == xpraSelWinId || !xpraClipFrom(entry->client) ||
+	    !xpraClipWindow()) {
 	    xpraClipFinish(FALSE, None, 8, NULL, 0);
 	    return;
 	}
@@ -2325,7 +3447,8 @@ xpraSetSelectionOwner(ClientPtr client)
 	stuff->window != xpraSelWinId) {
 	xpraSelOurs[sel] = FALSE;
 	xpraSelNTargets[sel] = 0;
-	xpraClipToken(sel);
+	if (xpraClipFrom(client))
+	    xpraClipToken(sel);
     }
     return rc;
 }
@@ -2450,7 +3573,7 @@ xpraClipAttached(void)
 	Selection *entry = xpraSelEntry(xpraSelAtom[i]);
 
 	if (entry && entry->window != None && entry->client &&
-	    entry->window != xpraSelWinId)
+	    entry->window != xpraSelWinId && xpraClipFrom(entry->client))
 	    xpraClipToken(i);
     }
 }
@@ -2499,8 +3622,13 @@ xpraClipDispatch(XwValue *p)
 }
 
 
+/*
+ * The hello.  To an information request that asks for them (it says
+ * "tightvnc.apps"), the applications as well, and who is shown them: from
+ * a walk of the windows that changes nothing for the client attached.
+ */
 static void
-xpraSendHello(XpraClient *c)
+xpraSendHello(XpraClient *c, Bool listApps)
 {
     char host[256], disp[32];
     time_t now = time(NULL);
@@ -2508,15 +3636,28 @@ xpraSendHello(XpraClient *c)
     int maxh = rfbScreen.height > 8192 ? rfbScreen.height : 8192;
     XwBuf *b = &xpraPkt;
 
-    host[0] = '\0';
-    gethostname(host, sizeof(host) - 1);
-    host[sizeof(host) - 1] = '\0';
+    xpraHostName(host, sizeof(host));
     sprintf(disp, ":%.20s", display);
 
     xpraBegin("hello");
     xwDictOpen(b);
     xwKeyStr(b, "version", XPRA_VERSION);
     xwKeyStr(b, "tightvnc", XVNCRELEASE " (build " XVNCBUILD ")");
+    /* applications can be chosen; the ids are this process's */
+    xwKeyInt(b, "tightvnc.apps", XPRA_APPS_VERSION);
+    xwKeyStr(b, "tightvnc.instance", xpraInstance);
+    if (listApps) {
+	Bool attached = xpraUI && !xpraUI->dead && !xpraUI->closing;
+
+	xpraGather();
+	xwPutStr(b, "applications");
+	xpraPutApps(b, TRUE);
+	xwPutStr(b, "tightvnc.attached");
+	if (attached)
+	    xpraPutText(b, (unsigned char *)xpraUI->label, strlen(xpraUI->label));
+	else
+	    xwPutStr(b, "");
+    }
     xwKeyBool(b, "rencodeplus", 1);
     xwKeyBool(b, "lz4", 1);
     xwKeyBool(b, "none", 1);
@@ -2590,6 +3731,23 @@ xpraSendHello(XpraClient *c)
     xpraSend(c);
 }
 
+/* what a client says it is, for whoever asks who is attached */
+static void
+xpraLabel(XpraClient *c, XwValue *caps)
+{
+    char type[64], host[64];
+
+    xwStr(xwGet(caps, "client_type"), type, sizeof(type));
+    xwStr(xwGet(caps, "hostname"), host, sizeof(host));
+    if (type[0] && host[0])
+	snprintf(c->label, sizeof(c->label), "%s on %s (%s)", type, host, c->name);
+    else if (type[0] || host[0])
+	snprintf(c->label, sizeof(c->label), "%s (%s)", type[0] ? type : host,
+		 c->name);
+    else
+	snprintf(c->label, sizeof(c->label), "%s", c->name);
+}
+
 static void
 xpraHandleHello(XpraClient *c, XwValue *p)
 {
@@ -2613,9 +3771,14 @@ xpraHandleHello(XpraClient *c, XwValue *p)
 	xpraDisconnect(c, "this server speaks rencodeplus only");
 	return;
     }
+    /* it chooses the applications it is shown */
+    c->apps = xwBool(xwGet(caps, "tightvnc.apps"), 0);
+    xpraLabel(c, caps);
 
-    xpraSendHello(c);
     xwStr(xwGet(caps, "request"), request, sizeof(request));
+    xpraSendHello(c, request[0] && c->apps);
+    if (c->dead)
+	return;
     if (request[0]) {
 	/* "xpra info", "xpra id", ...: the hello is the answer */
 	c->closing = TRUE;
@@ -2623,18 +3786,26 @@ xpraHandleHello(XpraClient *c, XwValue *p)
 	return;
     }
 
+    /* a UI client dropped since the last safe point goes first */
+    xpraDetach();
     if (xpraUI && xpraUI != c) {
 	xpraDisconnect(xpraUI, "a new client has connected");
+	/* ...as does one that telling it why was too much for */
+	xpraDetach();
 	xpraClipRelease();
     }
     xpraForgetAll();
     xpraUI = c;
     c->ui = TRUE;
+    /* what was chosen was the client before's: this one starts afresh */
+    xpraChooseNone(!c->apps);
     xpraClipHello(caps);
-    rfbLog("xpra: %s attached\n", c->name);
+    rfbLog("xpra: %s attached%s\n", c->name,
+	   c->apps ? ", choosing the applications it is shown" : "");
     xpraScan();
     xpraBegin("startup-complete");
     xpraSend(c);
+    xpraSendApps(c, TRUE);
     xpraClipAttached();
     xpraWrite(c);
     xpraSchedule(XPRA_DEFER_MS);
@@ -2718,10 +3889,12 @@ xpraDispatch(XpraClient *c, XwValue *p)
 	XpraWin *win;
 
 	for (win = xpraWins; win; win = win->next) {
-	    if (wid <= 0 || win->wid == wid)
+	    if (win->sent && (wid <= 0 || win->wid == wid))
 		win->refresh = TRUE;
 	}
 	xpraSchedule(XPRA_DEFER_MS);
+    } else if (xwIsStr(type, "select-applications")) {
+	xpraHandleSelect(c, p);
     }
     /* the rest (keymaps, clipboard, logging...) is not acted upon */
 }
@@ -2911,9 +4084,14 @@ xpraNewClient(int listener, Bool tcp)
 	xpraMaxFd = sock;
 }
 
-/* why == NULL: closed by us, as intended */
+/*
+ * Closed, and to be freed by xpraReap; why == NULL: closed by us, as
+ * intended.  If it is the UI client, what it had stays until xpraDetach:
+ * this is also called from inside xpraSend, whose callers go on using
+ * their window records.
+ */
 static void
-xpraCloseClient(XpraClient *c, const char *why)
+xpraDrop(XpraClient *c, const char *why)
 {
     if (c->dead)
 	return;
@@ -2924,21 +4102,45 @@ xpraCloseClient(XpraClient *c, const char *why)
     FD_CLR(c->sock, &xpraFds);
     close(c->sock);
     c->sock = -1;
-    if (c == xpraUI) {
-	rfbLog("xpra: %s detached\n", c->name);
-	xpraUI = NULL;
-	xpraClipRelease();
-	xpraForgetAll();
-	/* nothing it held down stays down */
-	KbdReleaseAllKeys();
-	if (xpraButtonMask) {
-	    int x, y;
+}
 
-	    xpraButtonMask = 0;
-	    GetSpritePosition(&x, &y);
-	    PtrAddEvent(0, x, y, NULL);
-	}
+/*
+ * The UI client has been dropped: what it had goes - its windows, its
+ * selections, what it chose, the keys and buttons it held down.  Only
+ * where nothing holds a window record: from xpraCloseClient, at the end of
+ * the timer's round, before a new client takes over, and before xpraReap
+ * frees the client (so xpraUI never points at one that was freed).
+ */
+static void
+xpraDetach(void)
+{
+    XpraClient *c = xpraUI;
+
+    if (!c || !c->dead)
+	return;
+    rfbLog("xpra: %s detached\n", c->name);
+    xpraUI = NULL;
+    xpraClipRelease();
+    xpraForgetAll();
+    /* what it chose was its own */
+    xpraChooseNone(TRUE);
+    /* nothing it held down stays down */
+    KbdReleaseAllKeys();
+    if (xpraButtonMask) {
+	int x, y;
+
+	xpraButtonMask = 0;
+	GetSpritePosition(&x, &y);
+	PtrAddEvent(0, x, y, NULL);
     }
+}
+
+/* why == NULL: closed by us, as intended */
+static void
+xpraCloseClient(XpraClient *c, const char *why)
+{
+    xpraDrop(c, why);
+    xpraDetach();
 }
 
 static void
@@ -2947,6 +4149,7 @@ xpraReap(void)
     XpraClient **prev = &xpraClients, *c;
     int i;
 
+    xpraDetach();
     while ((c = *prev)) {
 	if (!c->dead) {
 	    prev = &c->next;
@@ -3123,6 +4326,35 @@ xpraInitSockets(void)
 
 #define XPRA_ATOM(name) MakeAtom(name, strlen(name), TRUE)
 
+/*
+ * Who this process is, for a client that comes back: application ids
+ * mean the same only to the same process.  Random, made once.
+ */
+static void
+xpraMakeInstance(void)
+{
+    unsigned char r[8];
+    int fd = open("/dev/urandom", O_RDONLY), i;
+    ssize_t got = fd >= 0 ? read(fd, r, sizeof(r)) : -1;
+
+    if (fd >= 0)
+	close(fd);
+    if (got != (ssize_t)sizeof(r)) {
+	struct timeval tv;
+	unsigned long h;
+
+	gettimeofday(&tv, NULL);
+	h = xpraHash(2166136261UL, &tv, sizeof(tv));
+	h = xpraHash(h, &xpraStartTime, sizeof(xpraStartTime));
+	for (i = 0; i < (int)sizeof(r); i++) {
+	    h = xpraHash(h, &i, sizeof(i)) ^ (unsigned long)getpid();
+	    r[i] = (unsigned char)(h >> 13);
+	}
+    }
+    for (i = 0; i < (int)sizeof(r); i++)
+	sprintf(xpraInstance + 2 * i, "%02x", r[i]);
+}
+
 void
 xpraInit(void)
 {
@@ -3130,8 +4362,23 @@ xpraInit(void)
 	return;
 
     if (!xpraSocketsDone) {
+	const char *test = getenv("TIGHTVNC_TEST_XPRA_BACKLOG");
+	long limit = test ? atol(test) : 0;
+
 	xpraSocketsDone = TRUE;
+	/*
+	 * For the test suite only (tests/run-tests, "backlog"): a lower
+	 * limit on a client's unsent output, so that a test can make one
+	 * fall behind without sending it 192 MB.  It can only be lowered.
+	 */
+	if (limit > 0 && (unsigned long)limit < XPRA_MAX_BACKLOG) {
+	    xpraMaxBacklog = (size_t)limit;
+	    rfbLog("xpra: TIGHTVNC_TEST_XPRA_BACKLOG: a client is dropped "
+		   "beyond %ld bytes of unsent output\n", limit);
+	}
 	xpraStartTime = time(NULL);
+	/* application ids are counted from here for the life of the process */
+	xpraMakeInstance();
 	xwBufInit(&xpraPkt);
 	xwBufInit(&xpraPix);
 	xwBufInit(&xpraZ);
@@ -3162,7 +4409,19 @@ xpraInit(void)
     atomUTF8_STRING = XPRA_ATOM("UTF8_STRING");
     atomNET_WM_WINDOW_TYPE = XPRA_ATOM("_NET_WM_WINDOW_TYPE");
     atomNET_WM_PID = XPRA_ATOM("_NET_WM_PID");
+    atomTYPE_NORMAL = XPRA_ATOM("_NET_WM_WINDOW_TYPE_NORMAL");
+    atomTYPE_DIALOG = XPRA_ATOM("_NET_WM_WINDOW_TYPE_DIALOG");
+    atomCOMPOUND_TEXT = XPRA_ATOM("COMPOUND_TEXT");
     xpraClipInit();
+
+    /*
+     * Every connection is gone at a reset, and so are the dix's callbacks:
+     * ours is added again each time (the application ids go on counting).
+     */
+    memset(xpraApps, 0, sizeof(xpraApps));
+    if (!AddCallback(&ClientStateCallback, xpraClientState, NULL))
+	rfbLog("xpra: AddCallback failed: who runs an application is not "
+	       "known\n");
 }
 
 /* called once the screen exists, see rfbScreenInit */

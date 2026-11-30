@@ -17,6 +17,8 @@ A test that needs a program this machine lacks (xterm, xclock, xmessage,
 xwininfo, a window manager, xpra) is skipped, which is not a failure.
 """
 
+import ctypes
+import ctypes.util
 import os
 import random
 import shutil
@@ -88,7 +90,7 @@ def free_display():
 class Server:
     """An Xvnc on a display of its own, and the programs run on it."""
 
-    def __init__(self, xvnc, workdir, geometry="1400x1000", verbose=False, args=(), rgb=True):
+    def __init__(self, xvnc, workdir, geometry="1400x1000", verbose=False, args=(), rgb=True, env=None):
         self.dir = workdir
         self.display = free_display()
         self.rfb_port = free_port()
@@ -120,7 +122,8 @@ class Server:
         cmd += list(args)
         self.logfile = open(self.log, "wb")
         self.proc = subprocess.Popen(cmd, stdout=self.logfile, stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL, cwd=workdir)
+                                     stdin=subprocess.DEVNULL, cwd=workdir,
+                                     env=dict(os.environ, **env) if env else None)
         self.verbose = verbose
         if not wait_for(lambda: os.path.exists(self.socket) and
                         os.path.exists("/tmp/.X11-unix/X%d" % self.display) or
@@ -134,6 +137,10 @@ class Server:
         e["DISPLAY"] = ":%d" % self.display
         e["XAUTHORITY"] = self.auth
         e.pop("WAYLAND_DISPLAY", None)
+        # no session bus: a program that wants one and finds no address
+        # (marco) would start one through X11, and leave its address in
+        # ~/.dbus/session-bus for good
+        e["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=%s/no-bus" % self.sockdir
         return e
 
     def run(self, *argv, **kw):
@@ -1037,6 +1044,84 @@ def test_takeover(start, ctx):
     pixels_agree(srv, b)
 
 
+def test_backlog(start, ctx):
+    """a client that falls behind is dropped, whatever is being sent to it, and the server goes on"""
+    exe = appwin_helper(ctx)
+    # for this test only, the server takes a limit from the environment: a
+    # client is dropped beyond 8 KB of output it has not taken.  The hello,
+    # a list, 25 new windows fit in that; 450 lost-window packets do not.
+    srv = start(env={"TIGHTVNC_TEST_XPRA_BACKLOG": "8192"})
+    srv.run(exe, "alpha", "--at", "40,40")     # there all along: no reset
+    n, batch = 450, 25
+
+    def cell(i):
+        # 16x12 windows side by side under alpha's, none over another
+        return 20 * (i % 70), 300 + 16 * (i // 70), 16, 12
+
+    def attach(title):
+        c = srv.client(automap=False)           # no pixels: only what is tested
+        c.attach(cursors=False, **APPS)
+        apps = wait_apps_sent(c, lambda apps: titled(apps, title))
+        expect(apps, "no list with %s: %r" % (title, apps_sent(c)))
+        return c, titled(apps, title)["id"]
+
+    def build_up(name, first):
+        """An application whose n windows the client has been sent, a few
+        at a time: its connection, and the client."""
+        x = XConn(srv)
+        x.window("%s 0" % name, *cell(first))
+        c, app = attach("%s 0" % name)
+        c.send("select-applications", [app])
+        for i in range(1, n, batch):
+            for j in range(i, min(n, i + batch)):
+                x.window("%s %d" % (name, j), *cell(first + j), sync=False)
+            x.sync()
+            expect(c.pump(10, lambda c: len(c.windows) == min(n, i + batch)),
+                   "%s: %d windows sent of %d%s" % (name, len(c.windows), min(n, i + batch),
+                                                    ", the client was dropped" if c.closed else ""))
+        return x, c
+
+    def dropped(c, what, k):
+        """The client has been dropped (the k-th time), and what it had let go of."""
+        def logged():
+            log = open(srv.log, errors="replace").read()
+            return log.count("does not read what it is sent") == k and log.count(" detached") == k
+
+        expect(c.pump(10, lambda c: c.closed), "%s: the client was not dropped" % what)
+        wait_for(lambda: logged() or not srv.alive(), 5)
+        # what was being sent goes on a little after the client was dropped
+        wait_for(lambda: not srv.alive(), 0.5)
+        expect(srv.alive(), "%s: the server died: %s" % (what, srv.tail()))
+        expect(logged(), "%s: the log says %s" % (what, srv.tail(6)))
+
+    # hundreds of windows taken back at once, their connection gone
+    x, c = build_up("forget", 0)
+    x.close()
+    dropped(c, "windows that went", 1)
+    # ...or no longer chosen
+    y, c = build_up("unsend", n)
+    c.send("select-applications", [])
+    dropped(c, "windows no longer chosen", 2)
+    # a hundred and twenty windows announced at once
+    z = XConn(srv)
+    for i in range(120):
+        z.window("announce %d" % i, *cell(2 * n + i), sync=False)
+    z.sync()
+    c, app = attach("announce 0")
+    c.send("select-applications", [app])
+    dropped(c, "windows chosen", 3)
+
+    # and the server is as good as before
+    y.close()
+    z.close()
+    apps = wait_apps(srv, lambda apps: [a["title"] for a in apps] == ["alpha"])
+    expect([a["title"] for a in apps] == ["alpha"], "the applications at the end: %r" % apps)
+    c = srv.client(automap=False)
+    c.attach(cursors=False)
+    expect([w.title() for w in c.windows.values()] == ["alpha"], "windows at the end: %r" % list(c.windows.values()))
+    expect(srv.alive(), "the server died: " + srv.tail())
+
+
 def test_bad_input(start, ctx):
     """nothing a client sends stops the server"""
     need("xclock")
@@ -1476,6 +1561,1013 @@ def test_stock_clipboard(start, ctx):
         vfb.terminate()
         vfb.wait(5)
         log.close()
+
+
+# ---------------------------------------------------------------------------
+# choosing the applications shown
+
+APPS = {"tightvnc.apps": True}
+
+
+def appwin_helper(ctx):
+    """tests/appwin.c, built for this test: a main window, and a dialog and a popup on a signal."""
+    need("cc")
+    exe = os.path.join(ctx.dir, "appwin")
+    r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "appwin.c"), "-lX11"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Skip("tests/appwin.c does not compile here (libx11-dev?): " + r.stderr[-200:])
+    return exe
+
+
+def ask_apps(srv, tcp=False):
+    """An information request that asks for the applications: the hello that answers it, or None."""
+    c = srv.client(tcp=tcp)
+    try:
+        c.hello(request="info", **APPS)
+        c.pump(5, lambda c: c.closed)
+    finally:
+        c.close()
+    return c.server
+
+
+def wait_apps(srv, cond, seconds=8):
+    """Information requests until cond(applications) holds: the last list."""
+    end = time.monotonic() + seconds
+    while True:
+        apps = (ask_apps(srv) or {}).get("applications") or []
+        if cond(apps) or time.monotonic() > end:
+            return apps
+        time.sleep(0.2)
+
+
+def titled(apps, title):
+    """The application of a list with this title, or None."""
+    return next((a for a in apps or [] if a.get("title") == title), None)
+
+
+def by_id(apps, app_id):
+    return next((a for a in apps or [] if a.get("id") == app_id), None)
+
+
+def apps_sent(c):
+    """The last list of applications the client was sent, or None."""
+    p = last(c, "applications")
+    return p[1] if p else None
+
+
+def wait_apps_sent(c, cond, seconds=6):
+    """Packets until the last list the client was sent satisfies cond: that list, or None."""
+    ok = c.pump(seconds, lambda c: apps_sent(c) is not None and bool(cond(apps_sent(c))))
+    return apps_sent(c) if ok else None
+
+
+def window_titled(c, title):
+    """The window the client has with exactly this title, or None."""
+    return next((w for w in c.windows.values() if w.title() == title), None)
+
+
+def wait_window(c, title, seconds=5):
+    return wait_for(lambda: c.pump(0.2) and window_titled(c, title), seconds)
+
+
+def choose_apps(srv, *titles):
+    """A client that chooses applications, attached once these are listed: (client, their list entries)."""
+    wait_apps(srv, lambda apps: all(titled(apps, t) for t in titles))
+    c = srv.client()
+    c.attach(**APPS)
+    apps = wait_apps_sent(c, lambda apps: all(titled(apps, t) for t in titles))
+    expect(apps, "the client was not sent a list with %s: %r" % (", ".join(titles), apps_sent(c)))
+    return c, [titled(apps, t) for t in titles]
+
+
+def window_id(srv, name):
+    """The id of the window with this name, or None."""
+    for line in srv.output("xwininfo", "-name", name).splitlines():
+        if "Window id:" in line:
+            return int(line.split("Window id:")[1].split()[0], 16)
+    return None
+
+
+class XClientMessage(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int), ("l", ctypes.c_long * 5)]
+
+
+class XSelectionRequestEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("owner", ctypes.c_ulong), ("requestor", ctypes.c_ulong),
+                ("selection", ctypes.c_ulong), ("target", ctypes.c_ulong), ("property", ctypes.c_ulong),
+                ("time", ctypes.c_ulong)]
+
+
+class XSelectionEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("requestor", ctypes.c_ulong), ("selection", ctypes.c_ulong),
+                ("target", ctypes.c_ulong), ("property", ctypes.c_ulong), ("time", ctypes.c_ulong)]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("xclient", XClientMessage),
+                ("xselectionrequest", XSelectionRequestEvent), ("xselection", XSelectionEvent),
+                ("pad", ctypes.c_long * 24)]
+
+
+# event types, and predefined atoms
+KEY_PRESS, KEY_RELEASE, SELECTION_REQUEST, SELECTION_NOTIFY = 2, 3, 30, 31
+XA_ATOM, XA_STRING, XA_WM_NAME = 4, 31, 39
+
+# When the server dies under an XConn, the test fails and the run goes on:
+# what Xlib does by default is say so on stderr and end the process.
+X_IO_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+X_IO_ERROR_EXIT_HANDLER = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+x_io_error_quiet = X_IO_ERROR_HANDLER(lambda dpy: 0)
+x_io_error_go_on = X_IO_ERROR_EXIT_HANDLER(lambda dpy, data: None)
+
+
+class XConn:
+    """The test's own X connection, through libX11: a window that is shown,
+    selections taken with it (and pastes from it answered), other programs'
+    windows unmapped, minimised, given the focus, the keyboard grabbed.
+    (xdotool would do some of that, but it crashes on a server without XKB,
+    as this one is.)"""
+
+    def __init__(self, srv):
+        path = ctypes.util.find_library("X11")
+        if not path:
+            raise Skip("no libX11")
+        x = self.x = ctypes.CDLL(path)
+        vp, ul, i, u = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint
+        x.XOpenDisplay.restype = vp
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XDefaultRootWindow.restype = ul
+        x.XDefaultRootWindow.argtypes = [vp]
+        x.XCreateSimpleWindow.restype = ul
+        x.XCreateSimpleWindow.argtypes = [vp, ul, i, i, u, u, u, ul, ul]
+        x.XStoreName.argtypes = [vp, ul, ctypes.c_char_p]
+        x.XChangeProperty.argtypes = [vp, ul, ul, ul, i, i, ctypes.c_void_p, i]
+        x.XSetTransientForHint.argtypes = [vp, ul, ul]
+        x.XMapWindow.argtypes = [vp, ul]
+        x.XUnmapWindow.argtypes = [vp, ul]
+        x.XIconifyWindow.argtypes = [vp, ul, i]
+        x.XSetInputFocus.argtypes = [vp, ul, i, ul]
+        x.XSendEvent.argtypes = [vp, ul, i, ctypes.c_long, ctypes.POINTER(XEvent)]
+        x.XInternAtom.restype = ul
+        x.XInternAtom.argtypes = [vp, ctypes.c_char_p, i]
+        x.XSetSelectionOwner.argtypes = [vp, ul, ul, ul]
+        x.XSelectInput.argtypes = [vp, ul, ctypes.c_long]
+        x.XGrabKeyboard.argtypes = [vp, ul, i, i, i, ul]
+        x.XUngrabKeyboard.argtypes = [vp, ul]
+        x.XPending.argtypes = [vp]
+        x.XNextEvent.argtypes = [vp, ctypes.POINTER(XEvent)]
+        x.XSetCloseDownMode.argtypes = [vp, i]
+        x.XSync.argtypes = [vp, i]
+        x.XFlush.argtypes = [vp]
+        x.XCloseDisplay.argtypes = [vp]
+        # Xlib finds the cookie through the environment
+        old = os.environ.get("XAUTHORITY")
+        os.environ["XAUTHORITY"] = srv.auth
+        try:
+            self.dpy = x.XOpenDisplay((":%d" % srv.display).encode())
+        finally:
+            if old is None:
+                del os.environ["XAUTHORITY"]
+            else:
+                os.environ["XAUTHORITY"] = old
+        if not self.dpy:
+            raise AssertionError("the test cannot open the display")
+        if hasattr(x, "XSetIOErrorExitHandler"):        # libX11 1.7 and later
+            x.XSetIOErrorHandler.restype = vp
+            x.XSetIOErrorHandler.argtypes = [X_IO_ERROR_HANDLER]
+            x.XSetIOErrorHandler(x_io_error_quiet)
+            x.XSetIOErrorExitHandler.argtypes = [vp, X_IO_ERROR_EXIT_HANDLER, vp]
+            x.XSetIOErrorExitHandler(self.dpy, x_io_error_go_on, None)
+
+    def atom(self, name):
+        return self.x.XInternAtom(self.dpy, name.encode(), 0)
+
+    def window(self, title, x, y, w, h, transient_for=None, kind=None, own=None, sync=True, parent=None,
+               state=None):
+        """A window, shown.  kind: WM_NAME is title, bytes, in this type
+        (COMPOUND_TEXT, ...) rather than what XStoreName makes of it.  own:
+        it takes this selection as well, in the same flush as the map.
+        parent: in that window, not the root.  state: its WM_STATE, as a
+        window manager sets it (1 normal, 3 minimised)."""
+        win = self.x.XCreateSimpleWindow(self.dpy, parent or self.x.XDefaultRootWindow(self.dpy), x, y, w, h,
+                                         0, 0, 0xffffff)
+        if kind:
+            self.x.XChangeProperty(self.dpy, win, XA_WM_NAME, self.atom(kind), 8, 0, title, len(title))
+        else:
+            self.x.XStoreName(self.dpy, win, title.encode())
+        if state:
+            data = (ctypes.c_ulong * 2)(state, 0)
+            self.x.XChangeProperty(self.dpy, win, self.atom("WM_STATE"), self.atom("WM_STATE"), 32, 0, data, 2)
+        if transient_for:
+            self.x.XSetTransientForHint(self.dpy, win, transient_for)
+        self.x.XMapWindow(self.dpy, win)
+        if own:
+            self.x.XSetSelectionOwner(self.dpy, self.atom(own), win, 0)
+        if sync:
+            self.x.XSync(self.dpy, 0)
+        return win
+
+    def sync(self):
+        self.x.XSync(self.dpy, 0)
+
+    def redirect(self):
+        """Take what makes a window manager: the root's SubstructureRedirect."""
+        self.x.XSelectInput(self.dpy, self.x.XDefaultRootWindow(self.dpy), 1 << 20)
+        self.x.XSync(self.dpy, 0)
+
+    def rename(self, win, title):
+        self.x.XStoreName(self.dpy, win, title.encode())
+        self.x.XSync(self.dpy, 0)
+
+    def own(self, selection, win):
+        self.x.XSetSelectionOwner(self.dpy, self.atom(selection), win, 0)
+        self.x.XSync(self.dpy, 0)
+
+    def events(self):
+        """The events that have come, taken: [XEvent...]."""
+        got = []
+        while self.dpy and self.x.XPending(self.dpy):
+            ev = XEvent()
+            self.x.XNextEvent(self.dpy, ctypes.byref(ev))
+            got.append(ev)
+        return got
+
+    def serve(self, text):
+        """Answer what has been asked of the selections this connection
+        owns, as a program that copied text does: TARGETS, UTF8_STRING,
+        STRING.  The types of the other events that came, taken."""
+        others = []
+        for ev in self.events():
+            if ev.type != SELECTION_REQUEST:
+                others.append(ev.type)
+                continue
+            req = ev.xselectionrequest
+            prop = req.property or req.target
+            utf8 = self.atom("UTF8_STRING")
+            if req.target == self.atom("TARGETS"):
+                atoms = (ctypes.c_ulong * 3)(self.atom("TARGETS"), utf8, XA_STRING)
+                self.x.XChangeProperty(self.dpy, req.requestor, prop, XA_ATOM, 32, 0, atoms, 3)
+            elif req.target in (utf8, XA_STRING):
+                data = text.encode()
+                self.x.XChangeProperty(self.dpy, req.requestor, prop, req.target, 8, 0, data, len(data))
+            else:
+                prop = 0                                # None: not had
+            reply = XEvent()
+            reply.xselection.type = SELECTION_NOTIFY
+            reply.xselection.requestor = req.requestor
+            reply.xselection.selection = req.selection
+            reply.xselection.target = req.target
+            reply.xselection.property = prop
+            reply.xselection.time = req.time
+            self.x.XSendEvent(self.dpy, req.requestor, 0, 0, ctypes.byref(reply))
+            self.x.XFlush(self.dpy)
+        return others
+
+    def grab_keyboard(self, win):
+        """As a menu or a password prompt does: 0 if it has the keyboard."""
+        r = self.x.XGrabKeyboard(self.dpy, win, 0, 1, 1, 0)     # GrabModeAsync, CurrentTime
+        self.x.XSync(self.dpy, 0)
+        return r
+
+    def ungrab_keyboard(self):
+        self.x.XUngrabKeyboard(self.dpy, 0)
+        self.x.XSync(self.dpy, 0)
+
+    def unmap(self, win):
+        self.x.XUnmapWindow(self.dpy, win)
+        self.x.XSync(self.dpy, 0)
+
+    def map(self, win):
+        self.x.XMapWindow(self.dpy, win)
+        self.x.XSync(self.dpy, 0)
+
+    def focus(self, win):
+        self.x.XSetInputFocus(self.dpy, win, 1, 0)      # RevertToPointerRoot, CurrentTime
+        self.x.XSync(self.dpy, 0)
+
+    def minimise(self, win):
+        """What a program asks the window manager for (WM_CHANGE_STATE)."""
+        self.x.XIconifyWindow(self.dpy, win, 0)
+        self.x.XSync(self.dpy, 0)
+
+    def activate(self, win):
+        """Back from minimised, as a task bar asks for it (_NET_ACTIVE_WINDOW)."""
+        ev = XEvent()
+        ev.xclient.type = 33                            # ClientMessage
+        ev.xclient.window = win
+        ev.xclient.message_type = self.x.XInternAtom(self.dpy, b"_NET_ACTIVE_WINDOW", 0)
+        ev.xclient.format = 32
+        ev.xclient.l[0] = 2                             # from a pager
+        root = self.x.XDefaultRootWindow(self.dpy)
+        self.x.XSendEvent(self.dpy, root, 0, (1 << 19) | (1 << 20), ctypes.byref(ev))
+        self.x.XSync(self.dpy, 0)
+
+    def close(self, retain=False):
+        """retain: what it made stays after it has gone (RetainPermanent)."""
+        if self.dpy:
+            if retain:
+                self.x.XSetCloseDownMode(self.dpy, 1)
+            self.x.XCloseDisplay(self.dpy)
+            self.dpy = None
+
+
+def test_apps_listed(start, ctx):
+    """applications: one per X connection, with its pid, command, class, title and windows"""
+    need("xclock")
+    exe = appwin_helper(ctx)
+    srv = start()
+    host = socket.gethostname()
+    alpha = srv.run(exe, "alpha", "--at", "40,40")
+    beta = srv.run(exe, "beta", "--at", "400,40", "--connections", "2")
+    clock = srv.run("xclock", "-geometry", "120x120+800+40", "-name", "tclock")
+    gamma = srv.run(exe, "gamma", "--at", "40,520", "--wm-pid", "4242")
+
+    hello = ask_apps(srv)
+    expect(hello and hello.get("tightvnc.apps") == 1, "tightvnc.apps in the hello: %r" % (hello or {}).get("tightvnc.apps"))
+    inst = hello.get("tightvnc.instance")
+    expect(isinstance(inst, str) and len(inst) == 16 and all(ch in "0123456789abcdef" for ch in inst),
+           "tightvnc.instance: %r" % inst)
+    expect(ask_apps(srv, tcp=True).get("tightvnc.instance") == inst, "another tightvnc.instance on the TCP port")
+    expect(hello.get("tightvnc.attached") == "", "attached, with no client: %r" % hello.get("tightvnc.attached"))
+    plain = srv.client()
+    plain.hello(request="info")
+    plain.pump(5, lambda c: c.closed)
+    expect(plain.server and plain.server.get("tightvnc.apps") == 1 and "applications" not in plain.server,
+           "a request that does not ask for the applications: %r" % sorted(plain.server or {}))
+
+    def is_clock(a):
+        return a.get("class-instance") == ["tclock", "XClock"]
+
+    apps = wait_apps(srv, lambda apps: all(titled(apps, t) for t in ("alpha", "beta", "beta second", "gamma")) and
+                     any(is_clock(a) for a in apps))
+    expect(len(apps) == 5, "applications: %r" % apps)
+    ids = [a.get("id") for a in apps]
+    expect(all(isinstance(i, int) and i >= 1 for i in ids) and ids == sorted(set(ids)), "ids: %r" % ids)
+    a = titled(apps, "alpha")
+    expect(a["pid"] == alpha.pid, "alpha's pid is %r, not %d" % (a["pid"], alpha.pid))
+    expect(a["command"] == "%s alpha --at 40,40" % exe, "alpha's command: %r" % a["command"])
+    expect(a.get("class-instance") == ["alpha", "Appwin"], "alpha's class: %r" % a.get("class-instance"))
+    expect((a["windows"], a["hidden"]) == (1, 0), "alpha has %r windows, %r hidden" % (a["windows"], a["hidden"]))
+    expect(a["window-types"] == ["NORMAL"], "alpha's window types: %r" % a["window-types"])
+    expect(a["client-machine"] == host, "alpha's machine: %r" % a["client-machine"])
+    expect(a["selected"] is False and a["relayed"] is False, "with no client attached: %r" % a)
+    # two connections of one process: two applications, one pid
+    b1, b2 = titled(apps, "beta"), titled(apps, "beta second")
+    expect(b1["id"] != b2["id"] and b1["pid"] == b2["pid"] == beta.pid,
+           "beta's connections: %r and %r (pid %d)" % (b1, b2, beta.pid))
+    k = next(a for a in apps if is_clock(a))
+    expect(k["pid"] == clock.pid and k["command"] == "xclock -geometry 120x120+800+40 -name tclock",
+           "xclock (Xt, no _NET_WM_PID): pid %r, command %r" % (k["pid"], k["command"]))
+    g = titled(apps, "gamma")
+    expect(g["pid"] == gamma.pid, "gamma says _NET_WM_PID 4242; its pid is %r, not %d" % (g["pid"], gamma.pid))
+
+    # the windows say whose they are
+    c = srv.client()
+    c.attach()
+    gw, aw = window_titled(c, "gamma"), window_titled(c, "alpha")
+    expect(gw and aw and len(c.windows) == 5, "windows: %r" % list(c.windows.values()))
+    expect((gw.metadata.get("wm-pid"), gw.metadata.get("pid"), gw.metadata.get("tightvnc.app")) ==
+           (4242, gamma.pid, g["id"]), "gamma's window: %r" % gw.metadata)
+    expect("wm-pid" not in aw.metadata and aw.metadata.get("pid") == alpha.pid and
+           aw.metadata.get("tightvnc.app") == a["id"], "alpha's window: %r" % aw.metadata)
+    expect(not last(c, "applications"), "a client that did not ask was sent the applications")
+
+
+def test_apps_choose(start, ctx):
+    """a client that chooses: nothing before it does, then only what it chose, with dialogs and popups"""
+    exe = appwin_helper(ctx)
+    srv = start()
+    alpha = srv.run(exe, "alpha", "--at", "40,40")
+    # beta's popup lies over alpha's window
+    beta = srv.run(exe, "beta", "--at", "500,40", "--popup-at", "60,60")
+    c, (a, b) = choose_apps(srv, "alpha", "beta")
+    kinds = [p[0] for p in c.packets]
+    expect(kinds.index("applications") > kinds.index("startup-complete"), "the list came before startup-complete")
+    expect(not c.windows, "windows were sent before anything was chosen: %r" % list(c.windows.values()))
+    expect(a["selected"] is False and b["selected"] is False and "relayed" not in a, "the first list: %r" % [a, b])
+
+    c.send("select-applications", [a["id"]])
+    main = wait_window(c, "alpha")
+    expect(main, "alpha's window was not sent when it was chosen")
+    expect(main.metadata.get("tightvnc.app") == a["id"], "tightvnc.app: %r" % main.metadata.get("tightvnc.app"))
+    apps = wait_apps_sent(c, lambda apps: titled(apps, "alpha")["selected"])
+    expect(apps and not titled(apps, "beta")["selected"], "the list after the choice: %r" % apps_sent(c))
+    c.settle()
+    expect(list(c.windows.values()) == [main], "windows: %r" % list(c.windows.values()))
+
+    # its popup and its dialog come too
+    os.kill(alpha.pid, signal.SIGUSR2)
+    popup = wait_window(c, "alpha popup")
+    expect(popup and popup.override_redirect, "alpha's popup: %r" % popup)
+    expect(popup.metadata.get("parent") == main.wid, "the popup's parent: %r" % popup.metadata.get("parent"))
+    os.kill(alpha.pid, signal.SIGUSR1)
+    dialog = wait_window(c, "alpha dialog")
+    expect(dialog and not dialog.override_redirect, "alpha's dialog: %r" % dialog)
+    expect(dialog.metadata.get("transient-for") == main.wid and dialog.metadata.get("window-type") == ["DIALOG"],
+           "the dialog: %r" % dialog.metadata)
+    # another's do not
+    os.kill(beta.pid, signal.SIGUSR2)
+    c.pump(1.0)
+    expect(not window_titled(c, "beta popup") and not window_titled(c, "beta"),
+           "beta was not chosen: %r" % list(c.windows.values()))
+    expect(len(c.windows) == 3, "windows: %r" % list(c.windows.values()))
+
+    # beta chosen too: its popup lies over alpha's window, but is beta's
+    c.send("select-applications", [a["id"], b["id"]])
+    bpop = wait_window(c, "beta popup")
+    bmain = window_titled(c, "beta")
+    expect(bpop and bmain, "windows: %r" % list(c.windows.values()))
+    expect((bpop.metadata.get("parent"), bpop.metadata.get("transient-for")) == (bmain.wid, bmain.wid),
+           "beta's popup over alpha's window: parent %r, transient for %r; beta is %d, alpha %d" %
+           (bpop.metadata.get("parent"), bpop.metadata.get("transient-for"), bmain.wid, main.wid))
+
+    # one started later comes in a list of its own, not chosen
+    srv.run(exe, "gamma", "--at", "40,500")
+    apps = wait_apps_sent(c, lambda apps: titled(apps, "gamma"))
+    expect(apps and titled(apps, "gamma")["selected"] is False, "no list with gamma: %r" % apps_sent(c))
+    c.settle()
+    expect(not window_titled(c, "gamma"), "gamma's window was sent, not chosen")
+
+
+def test_apps_unchoose(start, ctx):
+    """unchosen windows are taken back, and come back with new wids; "all"; clients that do not choose"""
+    exe = appwin_helper(ctx)
+    srv = start()
+    srv.run(exe, "alpha", "--at", "40,40")
+    srv.run(exe, "beta", "--at", "500,40")
+    c, (a, b) = choose_apps(srv, "alpha", "beta")
+    c.send("select-applications", [a["id"], b["id"]])
+    expect(wait_for(lambda: c.pump(0.2) and window_titled(c, "alpha") and window_titled(c, "beta"), 5),
+           "windows: %r" % list(c.windows.values()))
+    old_a, old_b = window_titled(c, "alpha").wid, window_titled(c, "beta").wid
+    pixels_agree(srv, c)
+
+    c.send("select-applications", [b["id"]])
+    expect(c.pump(5, lambda c: last(c, "lost-window", lambda p: p[1] == old_a)), "no lost-window for alpha's window")
+    c.settle()
+    expect(not window_titled(c, "alpha") and window_titled(c, "beta") and window_titled(c, "beta").wid == old_b,
+           "windows: %r" % list(c.windows.values()))
+    apps = wait_apps_sent(c, lambda apps: not titled(apps, "alpha")["selected"])
+    expect(apps and titled(apps, "beta")["selected"], "the list: %r" % apps_sent(c))
+
+    c.send("select-applications", [a["id"], b["id"]])
+    again = wait_window(c, "alpha")
+    expect(again and again.wid not in (old_a, old_b), "chosen again, alpha's window came as %r" % again)
+    pixels_agree(srv, c)
+
+    # "all": every application, those to come too
+    c.send("select-applications", "all")
+    srv.run(exe, "gamma", "--at", "40,500")
+    expect(wait_window(c, "gamma", 6), "with \"all\", a new application was not shown")
+    apps = wait_apps_sent(c, lambda apps: titled(apps, "gamma") and all(x["selected"] for x in apps))
+    expect(apps, "with \"all\", the list: %r" % apps_sent(c))
+
+    # what is chosen is the client's: one taking over starts with nothing
+    d = srv.client()
+    d.attach(**APPS)
+    expect(wait_apps_sent(d, lambda apps: len(apps) == 3 and not any(x["selected"] for x in apps)),
+           "the new client's list: %r" % apps_sent(d))
+    expect(not d.windows, "the new client was sent %r" % list(d.windows.values()))
+    expect(c.pump(3, lambda c: c.closed) and c.disconnected, "the first client was not dropped")
+
+    # a client that does not choose gets everything, as before
+    e = srv.client(tcp=True)
+    e.attach()
+    expect(window_titled(e, "alpha") and window_titled(e, "beta") and window_titled(e, "gamma"),
+           "a client that does not choose: %r" % list(e.windows.values()))
+    expect(not last(e, "applications"), "a client that does not choose was sent the applications")
+    pixels_agree(srv, e)
+
+
+def test_apps_windowless(start, ctx):
+    """an application whose windows have gone stays listed, with none, and chosen"""
+    exe = appwin_helper(ctx)
+    srv = start()
+    alpha = srv.run(exe, "alpha", "--at", "40,40")
+    srv.run(exe, "beta", "--at", "500,40")
+    x = XConn(srv)
+    try:
+        c, (a, b) = choose_apps(srv, "alpha", "beta")
+        c.send("select-applications", [a["id"]])
+        win = wait_window(c, "alpha")
+        expect(win, "alpha's window was not sent")
+        xid = win.metadata["xid"]
+        x.unmap(xid)
+        expect(c.pump(5, lambda c: last(c, "lost-window", lambda p: p[1] == win.wid)), "no lost-window when it went")
+        apps = wait_apps_sent(c, lambda apps: by_id(apps, a["id"]) and by_id(apps, a["id"])["windows"] == 0)
+        entry = by_id(apps, a["id"])
+        expect(entry and entry["selected"] and entry["hidden"] == 0 and entry["title"] == "" and
+               entry["pid"] == alpha.pid and entry["window-types"] == [],
+               "alpha with no window: %r (list %r)" % (entry, apps_sent(c)))
+        x.map(xid)
+        expect(wait_window(c, "alpha"), "back, the chosen application's window was not sent")
+        expect(not window_titled(c, "beta"), "beta was not chosen")
+    finally:
+        x.close()
+
+
+def test_apps_minimised(start, ctx):
+    """under a window manager a minimised application is listed as hidden, and stays chosen"""
+    need("marco")
+    exe = appwin_helper(ctx)
+    srv = start()
+    wm = srv.run("marco", "--sm-disable", "--no-composite")
+    time.sleep(1.5)
+    if wm.poll() is not None:
+        raise Skip("marco does not run on this server")
+    srv.run(exe, "alpha", "--at", "40,40")
+    srv.run(exe, "beta", "--at", "500,40")
+    x = XConn(srv)
+    try:
+        c, (a, b) = choose_apps(srv, "alpha", "beta")
+        expect(len(apps_sent(c)) == 2, "the window manager is listed: %r" % apps_sent(c))
+        c.send("select-applications", [a["id"]])
+        win = wait_window(c, "alpha")
+        expect(win, "alpha's window was not sent")
+        expect(win.w == 300 and win.h == 200, "the frame was sent, not alpha's window: %r" % win)
+        xid = win.metadata["xid"]
+        x.minimise(xid)
+        expect(c.pump(5, lambda c: last(c, "lost-window", lambda p: p[1] == win.wid)),
+               "no lost-window when minimised")
+        apps = wait_apps_sent(c, lambda apps: by_id(apps, a["id"])["hidden"] == 1)
+        entry = by_id(apps, a["id"])
+        expect(entry and entry["windows"] == 0 and entry["selected"] and entry["title"] == "alpha" and
+               entry["window-types"] == ["NORMAL"], "alpha minimised: %r (list %r)" % (entry, apps_sent(c)))
+        x.activate(xid)
+        expect(wait_window(c, "alpha", 6), "brought back, the chosen application's window was not sent")
+        apps = wait_apps_sent(c, lambda apps: by_id(apps, a["id"])["windows"] == 1)
+        expect(apps and by_id(apps, a["id"])["hidden"] == 0, "alpha back: %r" % apps_sent(c))
+    finally:
+        x.close()
+
+
+def test_apps_frames(start, ctx):
+    """a window manager's frame with no application's window in it yet is nobody's application"""
+    srv = start()
+    wm, app = XConn(srv), XConn(srv)
+    try:
+        # what a window manager does: it holds the root's SubstructureRedirect,
+        # and maps a frame of its own before the window that goes in it
+        wm.redirect()
+        frame = wm.window("frame", 40, 40, 300, 200)
+        c = srv.client(automap=False)
+        c.attach()
+        c.settle()
+        apps = (ask_apps(srv) or {}).get("applications")
+        expect(apps == [], "the frame was taken for an application's window: %r" % apps)
+        expect(not c.windows, "the frame was sent: %r" % list(c.windows.values()))
+        # the application's window in it, marked by the window manager: that is shown
+        app.window("inside", 0, 0, 300, 200, parent=frame, state=1)
+        win = wait_window(c, "inside")
+        expect(win and len(c.windows) == 1, "windows: %r" % list(c.windows.values()))
+        apps = wait_apps(srv, lambda apps: titled(apps, "inside"))
+        expect([a["title"] for a in apps] == ["inside"], "the applications: %r" % apps)
+    finally:
+        wm.close()
+        app.close()
+
+
+def test_apps_info(start, ctx):
+    """an information request lists the applications and who is shown them, and disturbs nothing"""
+    need("xwininfo")
+    exe = appwin_helper(ctx)
+    srv = start()
+    alpha = srv.run(exe, "alpha", "--at", "40,40")
+    # beta over alpha (alpha's window made first, so it is the one below):
+    # the first client that attaches has alpha moved out from under beta,
+    # an information request must move neither
+    aid = wait_for(lambda: window_id(srv, "alpha"), 8)
+    expect(aid, "xwininfo cannot find alpha's window")
+    srv.run(exe, "beta", "--at", "100,100")
+    bid = wait_for(lambda: window_id(srv, "beta"), 8)
+    expect(bid, "xwininfo cannot find beta's window")
+
+    def where():
+        return srv.geometry(aid)[:2], srv.geometry(bid)[:2]
+
+    before = where()            # before any information request
+    expect(before == ((40, 40), (100, 100)), "where the windows are: %r" % (before,))
+    apps = wait_apps(srv, lambda apps: titled(apps, "alpha") and titled(apps, "beta"))
+    for tcp in (False, True, False):
+        hello = ask_apps(srv, tcp=tcp)
+        expect(len(hello.get("applications", [])) == 2, "the list: %r" % hello.get("applications"))
+    expect(where() == before, "an information request moved a window: %r, before %r" % (where(), before))
+    expect(all(x["relayed"] is False and x["selected"] is False for x in apps), "nobody attached: %r" % apps)
+
+    c, (a, b) = choose_apps(srv, "alpha", "beta")
+    # what an attach does, and a request must not: alpha moved from under beta
+    expect(where()[0] != (40, 40) and where()[1] == (100, 100),
+           "after an attach: alpha at %r, beta at %r" % where())
+    c.send("select-applications", [a["id"]])
+    expect(wait_window(c, "alpha"), "alpha's window was not sent")
+    for tcp in (False, True):
+        hello = ask_apps(srv, tcp=tcp)
+        apps = hello.get("applications")
+        expect(titled(apps, "alpha")["relayed"] is True and titled(apps, "beta")["relayed"] is False,
+               "relayed: %r" % apps)
+        expect(all(x["selected"] is False for x in apps), "selected, for one that chooses nothing: %r" % apps)
+        expect(str(hello.get("tightvnc.attached", "")).startswith("tightvnc tests"),
+               "tightvnc.attached: %r" % hello.get("tightvnc.attached"))
+    # the client attached stays, and is still told what changes
+    c.pump(0.5)
+    expect(not c.closed and c.disconnected is None, "the attached client was dropped: %r" % c.disconnected)
+    os.kill(alpha.pid, signal.SIGUSR1)
+    expect(wait_window(c, "alpha dialog"), "after the requests, alpha's dialog was not sent")
+
+
+def test_apps_bad_select(start, ctx):
+    """select-applications with the wrong things in it chooses nothing it should not"""
+    exe = appwin_helper(ctx)
+    srv = start()
+    # the first X connection: id 1, which a boolean True would look like
+    srv.run(exe, "alpha", "--at", "40,40")
+    srv.run(exe, "beta", "--at", "500,40")
+    c, (a, b) = choose_apps(srv, "alpha", "beta")
+    n = a["id"]
+    nothing = object()          # the packet with no choice in it at all
+    # a number with a fraction before a boolean: a server that took either
+    # for an integer would choose with [True] as well
+    garbage = [[float(n)], [n + 0.5], [True], [False], [str(n)], [str(n).encode()], [-n], [0], [-1], [99999],
+               [2 ** 40], [-2 ** 40], [2 ** 70], [[n]], [[[n]]], [{n: 1}], [None], {n: True}, {"all": True}, n,
+               True, None, 1.5, "ALL", "", "all ", b"\xff\xfe", ["all"], [], [99999] * 1100 + [n],
+               list(range(10 ** 6, 10 ** 6 + 200000)), nothing]
+    # one at a time: each list replaces the choice, so a later one would
+    # undo what an earlier one chose wrongly
+    for g in garbage:
+        what = "nothing" if g is nothing else repr(g) if len(repr(g)) < 60 else repr(g)[:57] + "..."
+        mark = len(c.packets)
+        c.send("select-applications", *([] if g is nothing else [g]))
+        c.settle(0.3)
+        expect(srv.alive(), "after %s the server died: %s" % (what, srv.tail()))
+        expect(not c.closed, "after %s the client was dropped" % what)
+        new = [p[6].get("title") for p in c.packets[mark:] if p[0] in ("new-window", "new-override-redirect")]
+        expect(not new and not c.windows, "%s chose %r" % (what, new or list(c.windows.values())))
+        expect(not any(x["selected"] for x in apps_sent(c)), "after %s, the list: %r" % (what, apps_sent(c)))
+    # a real choice still works, the extra items of the packet aside
+    c.send("select-applications", [n, 99999, -3], "and", "more")
+    expect(wait_window(c, "alpha"), "alpha could not be chosen after that")
+    c.settle()
+    expect(not window_titled(c, "beta"), "beta was chosen too")
+    # a client that does not say tightvnc.apps cannot choose
+    d = srv.client()
+    d.attach()
+    expect(window_titled(d, "alpha") and window_titled(d, "beta"), "windows: %r" % list(d.windows.values()))
+    d.send("select-applications", [n])
+    d.send("select-applications", [])
+    d.pump(1.0)
+    expect(window_titled(d, "alpha") and window_titled(d, "beta") and not last(d, "lost-window"),
+           "a client that does not choose chose: %r" % list(d.windows.values()))
+
+
+def test_apps_keys(start, ctx):
+    """keys typed in a chosen window reach it after a window not shown took the focus"""
+    need("xterm", "xwininfo")
+    exe = appwin_helper(ctx)
+    srv = start()
+    out = os.path.join(ctx.dir, "typed.txt")
+    term = srv.run("xterm", "-geometry", "80x24+40+40", "-T", "chosen", "-e", "sh", "-c", "cat > '%s'" % out)
+    srv.run(exe, "other", "--at", "800,40")
+    x = XConn(srv)
+    try:
+        c, (t, o) = choose_apps(srv, "chosen", "other")
+        c.send("select-applications", [t["id"]])
+        win = wait_window(c, "chosen")
+        expect(win, "the xterm's window was not sent")
+        c.focus(win)
+        c.pointer(win, 50, 50)
+        c.type(win, "one ")
+        c.settle(0.3)
+        oid = window_id(srv, "other")
+        expect(oid, "xwininfo cannot find the other window")
+        x.focus(oid)
+        # typed in the chosen window: the client knows nothing of the other
+        c.type(win, "two\n\x04")
+        wait_for(lambda: c.pump(0.2) and term.poll() is not None, 8)
+        got = open(out).read() if os.path.exists(out) else None
+        expect(term.poll() is not None and got == "one two\n",
+               "the xterm got %r%s" % (got, "" if term.poll() is not None else " and no control-d"))
+    finally:
+        x.close()
+
+
+def test_apps_grab(start, ctx):
+    """keys typed in a chosen window are dropped while an application not shown holds the keyboard"""
+    need("xterm")
+    srv = start()
+    out = os.path.join(ctx.dir, "typed.txt")
+    term = srv.run("xterm", "-geometry", "80x24+40+40", "-T", "chosen", "-e", "sh", "-c", "cat > '%s'" % out)
+    x = XConn(srv)
+    try:
+        grabber = x.window("grabber", 800, 40, 200, 100)
+        c, (t, g) = choose_apps(srv, "chosen", "grabber")
+        c.send("select-applications", [t["id"]])
+        win = wait_window(c, "chosen")
+        expect(win, "the xterm's window was not sent")
+        c.focus(win)
+        c.pointer(win, 50, 50)
+        c.type(win, "one ")
+        c.settle(0.3)
+        # a menu or a password prompt of an application not shown takes the
+        # keyboard: what is typed in the chosen window would all go to it
+        expect(x.grab_keyboard(grabber) == 0, "the keyboard could not be grabbed")
+        x.events()
+        c.type(win, "secret")
+        c.settle(0.5)
+        got = []
+        end = time.monotonic() + 1.0
+        while time.monotonic() < end:
+            got += [e.type for e in x.events()]
+            time.sleep(0.05)
+        expect(KEY_PRESS not in got,
+               "keys typed in the chosen window went to the application not shown that holds the keyboard: "
+               "%d presses" % got.count(KEY_PRESS))
+        # let go of, the keyboard is the chosen window's again
+        x.ungrab_keyboard()
+        c.type(win, "two\n\x04")
+        wait_for(lambda: c.pump(0.2) and term.poll() is not None, 8)
+        typed = open(out).read() if os.path.exists(out) else None
+        expect(term.poll() is not None and typed == "one two\n",
+               "the xterm got %r%s" % (typed, "" if term.poll() is not None else " and no control-d"))
+    finally:
+        x.close()
+
+
+def test_apps_helper(start, ctx):
+    """another connection's dialog for a chosen application is shown with it; a dialog for that one is not"""
+    exe = appwin_helper(ctx)
+    srv = start()
+    srv.run(exe, "alpha", "--at", "40,40")
+    srv.run(exe, "beta", "--at", "500,40")
+    helper, chain = XConn(srv), XConn(srv)
+    try:
+        c, (a, b) = choose_apps(srv, "alpha", "beta")
+        c.send("select-applications", [a["id"]])
+        main = wait_window(c, "alpha")
+        expect(main, "alpha's window was not sent")
+        # a file chooser of a portal, say: transient for alpha's window
+        hwin = helper.window("chooser", 80, 300, 200, 120, transient_for=main.metadata["xid"])
+        dialog = wait_window(c, "chooser")
+        expect(dialog, "the helper's dialog was not sent: %r" % list(c.windows.values()))
+        expect(dialog.metadata.get("transient-for") == main.wid and dialog.metadata.get("window-type") == ["DIALOG"],
+               "the helper's dialog: %r" % dialog.metadata)
+        apps = wait_apps_sent(c, lambda apps: titled(apps, "chooser") and titled(apps, "chooser")["selected"])
+        expect(apps and not titled(apps, "beta")["selected"], "the list: %r" % apps_sent(c))
+        h = titled(apps, "chooser")
+        expect(h["window-types"] == ["DIALOG"] and h["windows"] == 1, "the helper: %r" % h)
+        # one level only: a dialog for the helper's is not shown
+        chain.window("second", 400, 300, 150, 100, transient_for=hwin)
+        apps = wait_apps_sent(c, lambda apps: titled(apps, "second"))
+        expect(apps and not titled(apps, "second")["selected"], "the helper's helper: %r" % apps_sent(c))
+        c.settle()
+        expect(not window_titled(c, "second"), "the helper's helper was shown")
+        # a new title comes in the list (not at once: once in a while)
+        helper.rename(hwin, "chooser renamed")
+        expect(wait_apps_sent(c, lambda apps: by_id(apps, h["id"])["title"] == "chooser renamed"),
+               "the new title did not come: %r" % apps_sent(c))
+        # alpha not chosen any more: its helper goes with it
+        c.send("select-applications", [b["id"]])
+        expect(c.pump(5, lambda c: last(c, "lost-window", lambda p: p[1] == dialog.wid)),
+               "the helper's dialog stayed when alpha went")
+        apps = wait_apps_sent(c, lambda apps: not by_id(apps, h["id"])["selected"])
+        expect(apps, "the helper is still selected: %r" % apps_sent(c))
+    finally:
+        helper.close()
+        chain.close()
+
+
+def test_apps_raise(start, ctx):
+    """a click raises a chosen window over the popup of an application not shown"""
+    need("xwininfo")
+    exe = appwin_helper(ctx)
+    srv = start()
+    # alpha above beta, then beta's popup above both: only the popup is over alpha
+    beta = srv.run(exe, "beta", "--at", "500,40", "--popup-at", "80,80")
+    wait_apps(srv, lambda apps: titled(apps, "beta"))
+    srv.run(exe, "alpha", "--at", "40,40")
+    c, (a, b) = choose_apps(srv, "alpha", "beta")
+    c.send("select-applications", [a["id"]])
+    win = wait_window(c, "alpha")
+    expect(win, "alpha's window was not sent")
+    os.kill(beta.pid, signal.SIGUSR2)
+    expect(wait_for(lambda: window_id(srv, "beta popup"), 5), "beta's popup did not appear")
+    c.settle()
+    expect(not window_titled(c, "beta popup"), "beta's popup was sent, beta not chosen")
+    # clear of the popup: the window is raised over it, and all of it can be sent
+    c.click(win, 250, 150)
+    pixels_agree(srv, c, [win])
+
+
+def test_apps_reused(start, ctx):
+    """a window whose XID or connection changes hands is another application's: taken back, sent anew"""
+    need("xwininfo")
+    exe = appwin_helper(ctx)
+    srv = start()
+    alpha = srv.run(exe, "alpha", "--at", "40,40")
+    srv.run(exe, "beta", "--at", "500,40")
+    x = XConn(srv)
+    try:
+        x.window("kept", 40, 500, 200, 100)
+        c, (a, b, k) = choose_apps(srv, "alpha", "beta", "kept")
+        # everything shown, as a plain attach has it: a window followed by
+        # its XID alone would simply be renamed
+        c.send("select-applications", "all")
+        win, kwin = wait_window(c, "alpha"), wait_window(c, "kept")
+        expect(win and kwin, "windows: %r" % list(c.windows.values()))
+        axid = win.metadata["xid"]
+
+        # the client index comes free and is taken at once, the XIDs start again
+        os.killpg(alpha.pid, signal.SIGKILL)
+        alpha.wait()
+        srv.run(exe, "delta", "--at", "40,40")
+        dw = wait_window(c, "delta", 8)
+        expect(dw, "delta's window was not sent: %r" % list(c.windows.values()))
+        expect(window_id(srv, "delta") == axid,
+               "delta did not get alpha's XID %#x but %r: nothing was reused" % (axid, window_id(srv, "delta")))
+        expect(last(c, "lost-window", lambda p: p[1] == win.wid), "alpha's window was not taken back")
+        apps = wait_apps_sent(c, lambda apps: titled(apps, "delta") and not by_id(apps, a["id"]))
+        expect(apps, "no list with delta and without alpha: %r" % apps_sent(c))
+        d = titled(apps, "delta")
+        expect(d["id"] not in (a["id"], b["id"], k["id"]) and d["selected"], "delta: %r" % d)
+        expect(dw.wid != win.wid and dw.metadata.get("tightvnc.app") == d["id"],
+               "delta came as alpha's window renamed: wid %d (alpha's %d), tightvnc.app %r" %
+               (dw.wid, win.wid, dw.metadata.get("tightvnc.app")))
+
+        # a connection that leaves its window behind as it goes: the same
+        # window, the same XID, but no longer that application's
+        x.close(retain=True)
+        expect(c.pump(5, lambda c: last(c, "lost-window", lambda p: p[1] == kwin.wid)),
+               "the window left behind was not taken back from the application that left")
+        again = wait_window(c, "kept")
+        expect(again and again.wid != kwin.wid and again.metadata.get("xid") == kwin.metadata["xid"] and
+               again.metadata.get("tightvnc.app") not in (None, k["id"]),
+               "the window left behind came as %r, it was %r" % (again and again.metadata, kwin.metadata))
+        apps = wait_apps_sent(c, lambda apps: titled(apps, "kept") and titled(apps, "kept")["id"] != k["id"])
+        e = titled(apps or [], "kept")
+        expect(e and e["id"] == again.metadata["tightvnc.app"] and e["pid"] == 0 and e["command"] == "",
+               "the window left behind, in the list: %r (list %r)" % (e, apps_sent(c)))
+    finally:
+        x.close()
+
+
+def clip_paste(c, rid, selection, serving=(), seconds=8):
+    """The client pastes: what it is given (bytes), or None if told there
+    is nothing.  Meanwhile the (XConn, text) of serving answer what they
+    are asked, as the programs that copied would."""
+    def answer(c):
+        return (last(c, "clipboard-contents", lambda p: p[1] == rid) or
+                last(c, "clipboard-contents-none", lambda p: p[1] == rid))
+
+    c.send("clipboard-request", rid, selection, "UTF8_STRING")
+    end = time.monotonic() + seconds
+    while not answer(c) and not c.closed and time.monotonic() < end:
+        for conn, text in serving:
+            conn.serve(text)
+        c.pump(0.05, answer)
+    p = answer(c)
+    expect(p, "no answer to a paste of %s" % selection)
+    return bytes(p[6]) if p[0] == "clipboard-contents" else None
+
+
+def test_apps_clipboard(start, ctx):
+    """only what the applications shown, and programs without windows, copy goes to the client: token and paste"""
+    helper = clip_helper(ctx)
+    exe = appwin_helper(ctx)
+    srv = start()
+    env = srv.env()
+    srv.run(exe, "alpha", "--at", "40,40")
+    x, late = XConn(srv), XConn(srv)
+    serving = [(x, "copied by the copier"), (late, "copied by the late copier")]
+    owners = []
+    try:
+        win = x.window("copier", 500, 40, 200, 100)
+        wait_apps(srv, lambda apps: titled(apps, "alpha") and titled(apps, "copier"))
+        c = srv.client()
+        c.attach(clipboard={"enabled": True, "selections": ["CLIPBOARD", "PRIMARY"]}, **APPS)
+        apps = wait_apps_sent(c, lambda apps: titled(apps, "alpha") and titled(apps, "copier"))
+        expect(apps, "no list: %r" % apps_sent(c))
+        a, k = titled(apps, "alpha"), titled(apps, "copier")
+        c.send("select-applications", [a["id"]])
+        expect(wait_window(c, "alpha"), "alpha's window was not sent")
+
+        def tokens(since, selection):
+            return [p for p in c.packets[since:] if p[0] == "clipboard-token" and p[1] == selection]
+
+        # a program with no window copies: the client is told, and a paste gets it
+        text = "from a program with no window"
+        owners.append(clip_own(env, helper, "CLIPBOARD", text))
+        expect(c.pump(5, lambda c: tokens(0, "CLIPBOARD")), "no clipboard-token for a program with no window")
+        got = clip_paste(c, 11, "CLIPBOARD", serving)
+        expect(got == text.encode(), "a paste of what a program with no window copied: %r" % got)
+
+        # one with a window, not chosen: no token, and a paste (the client
+        # still holds the selection from the token before) gets nothing of it
+        n = len(c.packets)
+        x.own("CLIPBOARD", win)
+        expect(wait_for(lambda: owners[0].poll() is not None, 5), "the copier did not take the clipboard")
+        c.pump(1.0)
+        expect(not tokens(n, "CLIPBOARD"), "what an application not chosen copied went to the client")
+        got = clip_paste(c, 12, "CLIPBOARD", serving)
+        expect(got is None, "a paste was given what an application not chosen copied: %r" % got)
+
+        # one that maps a window and copies in the same breath, before any
+        # scan has seen the window, is no program without windows either
+        n = len(c.packets)
+        lwin = late.window("late copier", 500, 300, 200, 100, own="PRIMARY")
+        apps = wait_apps_sent(c, lambda apps: titled(apps, "late copier"))
+        expect(apps and not titled(apps, "late copier")["selected"], "the late copier: %r" % apps_sent(c))
+        expect(not tokens(n, "PRIMARY"), "what a window mapped and copied at once went to the client")
+        got = clip_paste(c, 13, "PRIMARY", serving)
+        expect(got is None, "a paste was given what the late copier copied: %r" % got)
+
+        # chosen, an application's copies are the client's: told, and pasted
+        c.send("select-applications", [a["id"], k["id"]])
+        expect(wait_window(c, "copier"), "the copier's window was not sent")
+        n = len(c.packets)
+        x.own("PRIMARY", win)
+        expect(c.pump(5, lambda c: tokens(n, "PRIMARY")), "no clipboard-token from a chosen application")
+        got = clip_paste(c, 14, "PRIMARY", serving)
+        expect(got == b"copied by the copier", "a paste of what a chosen application copied: %r" % got)
+
+        # after that token, one not chosen copies: the client keeps the
+        # selection it took, and a paste of it gets nothing
+        n = len(c.packets)
+        late.own("PRIMARY", lwin)
+        c.pump(1.0)
+        expect(not tokens(n, "PRIMARY"), "what the late copier copied later went to the client")
+        got = clip_paste(c, 15, "PRIMARY", serving)
+        expect(got is None, "after a chosen application's token, a paste was given what one not chosen "
+               "copied: %r" % got)
+    finally:
+        x.close()
+        late.close()
+        for p in owners:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(5)
+
+
+def utf8_locale():
+    """A UTF-8 locale this machine has (for the X programs run here), or None."""
+    try:
+        have = subprocess.run(["locale", "-a"], capture_output=True, text=True, timeout=10).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    have = [h.lower().replace("-", "") for h in have]
+    return next((loc for loc in ("en_US.UTF-8", "C.UTF-8") if loc.lower().replace("-", "") in have), None)
+
+
+def test_titles(start, ctx):
+    """titles in COMPOUND_TEXT (Xt and Motif programs) are read, control characters become spaces"""
+    srv = start()
+    # WM_NAME as these bytes, of this type: the title meant
+    cases = [
+        (b"\x1b-L\xbf\xe0\xd8\xd2\xd5\xe2", "COMPOUND_TEXT", "Привет"),
+        (b"ab\x1b$(BF|K\\8l\x1b(Bcd", "COMPOUND_TEXT", "ab???cd"),    # JIS X 0208: not read
+        (b"x\x1b%G\xe2\x9c\x93\x1b%@y", "COMPOUND_TEXT", "x✓y"),   # a segment of UTF-8
+        (b"Gr\xf6\xdfe", "COMPOUND_TEXT", "Größe"),           # no escape: ISO 8859-1
+        (b"\x1b-A\xe9t\xe9 \x1b-L\xbf\xf0\x1b-A\xe0", "COMPOUND_TEXT", "été П№à"),
+        (b"p\x9b2]q\x9b]r\x07s\x1b$)Ct\xb0\xa1u", "COMPOUND_TEXT", "pqr st?u"),
+        ("Größe".encode(), "STRING", "Größe"),     # STRING that is UTF-8
+        (b"Gr\xf6\xdfe", "STRING", "Größe"),                  # and that is ISO 8859-1
+        (b"a\tb\x1bc\xc2\x85d", "STRING", "a b c d"),                   # control characters, in UTF-8
+        (b"\xe9\x01z\x9b", "STRING", "é z "),                      # and in ISO 8859-1
+    ]
+    x = XConn(srv)
+    try:
+        wins = [x.window(data, 40 + 220 * (i % 5), 300 + 140 * (i // 5), 200, 100, kind=kind)
+                for i, (data, kind, _) in enumerate(cases)]
+        # a real Xt program, in a UTF-8 locale: COMPOUND_TEXT for a title in Cyrillic
+        loc = utf8_locale() if shutil.which("xclock") else None
+        if loc:
+            env = dict(srv.env(), LANG=loc, LC_ALL=loc)
+            srv.apps.append(subprocess.Popen(
+                ["xclock", "-name", "tclock", "-title", "Часы", "-geometry", "120x120+40+40"],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True))
+
+        def is_clock(a):
+            return a.get("class-instance") == ["tclock", "XClock"]
+
+        apps = wait_apps(srv, lambda apps: len(apps) == (2 if loc else 1))
+        # the application's title is its first window's
+        expect(titled(apps, cases[0][2]), "the applications: %r" % apps)
+        clock = next((a for a in apps if is_clock(a)), None)
+        expect(not loc or (clock and clock["title"] == "Часы"),
+               "xclock -title in %s: %r" % (loc, clock))
+        c = srv.client(automap=False)
+        c.attach()
+        got = {w.metadata["xid"]: w.title() for w in c.windows.values()}
+        wrong = ["%r as %r, not %r" % (data, got.get(wins[i]), title)
+                 for i, (data, kind, title) in enumerate(cases) if got.get(wins[i]) != title]
+        expect(not wrong, "titles: " + "; ".join(wrong))
+        expect(not loc or "Часы" in got.values(), "xclock's window: %r" % list(got.values()))
+    finally:
+        x.close()
 
 
 TESTS = [(name[5:], fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]

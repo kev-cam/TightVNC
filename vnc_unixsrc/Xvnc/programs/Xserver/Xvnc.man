@@ -151,6 +151,8 @@ gets.
 Let Xpra clients show the desktop's windows as well, each as a window of
 its own on their screen, with the clipboard shared (see XPRA below); VNC
 viewers work as before.  One Xpra client at a time: a new one takes over.
+A client may choose the applications it is shown (see CHOOSING
+APPLICATIONS below).
 It listens on the unix socket \fI~/.xpra/host\-display\fR, which is where
 \fBxpra attach :display\fR, \fBxpra list\fR and \fBxpra\-view\fR look.
 Only the user who started the server can connect to it.
@@ -161,8 +163,10 @@ The same, on this unix socket.
 \fB\-xpraport\fR \fIport\fR
 The same, on this TCP port of the loopback interface.  Xpra clients are
 not asked for a password, so the port is not opened to the network: reach
-it through a tunnel (\fBssh \-L\fR).  May be given with \fB\-xpra\fR or
-\fB\-xprasocket\fR.
+it through a tunnel (\fBssh \-L\fR).  Any user of this machine can
+connect to it, though: take the session over, or, without anyone
+noticing, list its applications with their titles and command lines.
+May be given with \fB\-xpra\fR or \fB\-xprasocket\fR.
 .SH XPRA
 A VNC viewer shows the whole desktop in one window.  An Xpra client shows
 every top level window of the desktop as a window of its own, among the
@@ -205,6 +209,62 @@ and give cut text through the cut buffer, as before.)
 .PP
 Not supported: sound, the bell, and the lossy picture encodings (windows
 are sent losslessly, compressed with LZ4).
+.SH CHOOSING APPLICATIONS
+An Xpra client can be shown some of the desktop's applications instead
+of all of them.  An application is an X client connection: a program, or
+each connection of a program that opens several.  (Everything \fBssh \-X\fR
+forwards from another machine comes through the one local \fBssh\fR, so
+it all has that process id; each forwarded program is still an
+application of its own.)
+.PP
+A client that says so (\fBxpra\-view \-\-app\fR, \fB\-\-choose\fR) is sent
+the list of the applications that have windows, with the process id,
+command line, class, title and number of windows of each, and chooses
+among them; as long as it has chosen nothing it is shown nothing.  A
+client that does not say so (\fBxpra attach\fR) is shown every window,
+as before.
+.PP
+Shown are the windows of the applications chosen, with their dialogs and
+popups (a menu belongs to the connection that made it), and the windows
+of a helper: an application with a window transient for (WM_TRANSIENT_FOR)
+a window of one that was chosen, as a portal's file chooser or a
+plug-in's dialog is.  A prompt that names no window it belongs to
+(pinentry, polkit, the candidate window of an input method, a
+notification) has to be chosen itself.
+.PP
+An application stays listed as long as its connection lasts, also while
+it has no window, or only minimised ones or ones on another workspace
+(counted as hidden), and what was chosen stays chosen until it ends.  The
+ids of the applications are never used twice by one server; the hello
+says which server process gave them.  What was chosen is the client's:
+one that takes over starts afresh.
+.PP
+While only some applications are shown, keys typed in a window shown go
+to it even when an application not shown has taken the focus.  While an
+application not shown holds the keyboard, though (a menu or a password
+prompt of its is open, which the client does not show), keys typed are
+dropped, key releases aside: they would all go to it, unseen.  A click
+raises the window clicked above the windows of applications not shown;
+clicks do go to an application not shown that holds the pointer, since a
+click elsewhere is what closes a menu.
+.PP
+What a program copies (CLIPBOARD, PRIMARY) goes to the client, and is
+given to it when it pastes, when the program is an application shown,
+or a program without windows (\fBxclip\fR, a clipboard manager); what an
+application not shown copies stays in the desktop, and a paste on the
+client's side gets nothing of it.  Both are decided when they happen,
+and a program has no windows until it maps one: one that copies before
+it maps its first window, or that never maps one (one that lives in the
+system tray), is a program without windows; so is a clipboard manager
+without windows that takes over what an application not shown copied,
+which then goes to the client.  Pastes from the client are answered to
+any program.
+.PP
+A client can also just ask for the list (\fBxpra\-view \-\-list\fR); it is
+answered without disturbing the client attached.  The list can lack a
+window that the first client to attach would bring onto the screen: when
+no window manager is running, a window wholly off the screen is moved
+onto it then, not when the list is asked for.
 .SH BUGS
 There are many security problems in current Xvnc implementation. It's
 recommended to restrict network access to Xvnc servers from untrusted
