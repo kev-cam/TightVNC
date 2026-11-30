@@ -1056,6 +1056,9 @@ RemoveEnabledDevice(fd)
 {
     FD_CLR(fd, &EnabledDevices);
     FD_CLR(fd, &AllSockets);
+    /* as CloseDownFileDescriptor does: ListenToAllClients would put it back */
+    if (GrabInProgress)
+	FD_CLR(fd, &SavedAllSockets);
 }
 
 /*****************

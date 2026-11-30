@@ -241,6 +241,25 @@ def pixels_agree(srv, client, wins=None, tries=4):
     raise AssertionError("; ".join(last))
 
 
+def cpu_s(srv):
+    """The CPU time the server has used so far, user and system, in seconds."""
+    with open("/proc/%d/stat" % srv.proc.pid) as f:
+        # after the command, which may hold spaces: utime and stime are the
+        # 14th and 15th fields
+        fields = f.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def xdpyinfo_answers(srv, seconds=5.0):
+    """Whether the server answers a new X client, xdpyinfo, within this long."""
+    try:
+        r = subprocess.run(["xdpyinfo"], env=srv.env(), stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0
+
+
 # ---------------------------------------------------------------------------
 # the tests: each takes a function that starts a server
 
@@ -1321,6 +1340,44 @@ def test_bad_input(start, ctx):
     pixels_agree(srv, c)
 
 
+def test_xpra_close_during_grab(start, ctx):
+    """an Xpra client that goes during a server grab: after the grab the server answers, and does not spin"""
+    need("xdpyinfo")
+    srv = start()
+    x = XConn(srv)
+    answers = True
+    try:
+        c = srv.client()
+        c.attach()
+        x.grab_server()
+        # The relay goes on reading its clients during a grab (their fds are
+        # enabled devices, not X clients), so it drops this one inside the
+        # grab.  The fd must leave the set saved at the grab as well: put
+        # back at the ungrab, it makes every select fail with EBADF, and the
+        # server spins, never reading an X client again.
+        c.close()
+        time.sleep(0.5)
+        expect(wait_for(lambda: " detached" in open(srv.log, errors="replace").read(), 4.5),
+               "the relay did not drop the client during the grab: " + srv.tail())
+        x.ungrab_server()
+        t0 = cpu_s(srv)
+        time.sleep(2.0)
+        used = cpu_s(srv) - t0
+        answers = xdpyinfo_answers(srv, 5)
+        wrong = []
+        if used >= 0.5:
+            wrong.append("used %.2f s of CPU in 2 s" % used)
+        if not answers:
+            wrong.append("did not answer xdpyinfo within 5 s")
+        expect(not wrong, "after the grab the server " + " and ".join(wrong))
+    finally:
+        # XCloseDisplay waits for an answer, and a server that no longer
+        # reads would never give it: the run stops the server after the
+        # test, which ends this connection too
+        if answers:
+            x.close()
+
+
 def test_server_reset(start, ctx):
     """when the last X program exits the X server resets: clients stay"""
     need("xclock", "xterm")
@@ -1806,7 +1863,8 @@ BAD_ALLOC, BAD_NAME = 11, 15
 class XConn:
     """The test's own X connection, through libX11: a window that is shown,
     selections taken with it (and pastes from it answered), other programs'
-    windows unmapped, minimised, given the focus, the keyboard grabbed.
+    windows unmapped, minimised, given the focus, the keyboard or the server
+    grabbed.
     (xdotool would do some of that, but it crashes on a server without XKB,
     as this one is.)"""
 
@@ -1836,6 +1894,8 @@ class XConn:
         x.XSelectInput.argtypes = [vp, ul, ctypes.c_long]
         x.XGrabKeyboard.argtypes = [vp, ul, i, i, i, ul]
         x.XUngrabKeyboard.argtypes = [vp, ul]
+        x.XGrabServer.argtypes = [vp]
+        x.XUngrabServer.argtypes = [vp]
         x.XPending.argtypes = [vp]
         x.XNextEvent.argtypes = [vp, ctypes.POINTER(XEvent)]
         x.XSetCloseDownMode.argtypes = [vp, i]
@@ -1975,6 +2035,16 @@ class XConn:
 
     def ungrab_keyboard(self):
         self.x.XUngrabKeyboard(self.dpy, 0)
+        self.x.XSync(self.dpy, 0)
+
+    def grab_server(self):
+        """The server to this connection alone, as some window managers take
+        it while they draw: other X clients' requests wait for the ungrab."""
+        self.x.XGrabServer(self.dpy)
+        self.x.XSync(self.dpy, 0)
+
+    def ungrab_server(self):
+        self.x.XUngrabServer(self.dpy)
         self.x.XSync(self.dpy, 0)
 
     def unmap(self, win):
