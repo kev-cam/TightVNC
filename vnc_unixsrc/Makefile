@@ -29,6 +29,11 @@ PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
 MAN1DIR = $(PREFIX)/share/man/man1
 INSTALL ?= install
+# The X server's Xpra relay, which it loads from ../lib/tightvnc beside
+# itself: installed with the same PREFIX as the server that runs it.
+LIBDIR = $(PREFIX)/lib
+RELAYDIR = $(LIBDIR)/tightvnc
+RELAY = Xvnc/programs/Xserver/hw/vnc/xpra-relay.so
 
 # what is built : the name it is installed under : its manual page
 PROGRAMS = \
@@ -45,15 +50,22 @@ PROGRAMS = \
 # what would go in is then the programs from before, not what the tree has.
 # Only sources that have an object are looked at, so a file the build does
 # not compile cannot stop it.  The vncserver script goes in with the commit
-# it is installed from (build-id) written into it, for its -version.
+# it is installed from (build-id) written into it, for its -version.  The X
+# server's Xpra relay goes in by rename, as a new inode, so that a server
+# that has it mapped, or is loading it, never sees a file half written;
+# xpra-relay.so.prev is the one it replaced (mv it back to go back).
 install:
 	@if [ ! -x Xvnc/programs/Xserver/Xvnc ]; then \
 	    echo "*** The X server has not been built: run make (or make server) first."; \
 	    exit 1; \
 	fi
+	@if [ ! -f $(RELAY) ]; then \
+	    echo "*** The X server's Xpra relay ($(RELAY)) has not been built: run make (or make server) first."; \
+	    exit 1; \
+	fi
 	@changed=$$(find Xvnc libvncauth vncviewer vncpasswd vncconnect -name '*.o' 2>/dev/null | \
 	    while read o; do \
-		c=$${o%.o}.c; \
+		case $$o in *.pic.o) c=$${o%.pic.o}.c;; *) c=$${o%.o}.c;; esac; \
 		if [ -e "$$c" ] && [ "$$c" -nt "$$o" ]; then echo "$$c"; break; fi; \
 	    done); \
 	if [ -n "$$changed" ]; then \
@@ -61,7 +73,8 @@ install:
 	    echo "*** first, or what goes in is the programs from before the change."; \
 	    exit 1; \
 	fi
-	@if [ -n "$$(find Xvnc -name '*.o' -newer Xvnc/programs/Xserver/Xvnc 2>/dev/null | head -1)" ]; then \
+	@if [ -n "$$(find Xvnc -name '*.o' ! -name '*.pic.o' -newer Xvnc/programs/Xserver/Xvnc 2>/dev/null | head -1)" ] || \
+	    [ -n "$$(find Xvnc -name '*.pic.o' -newer $(RELAY) 2>/dev/null | head -1)" ]; then \
 	    echo "*** The X server's last build did not finish: run make (or make server) first."; \
 	    exit 1; \
 	fi
@@ -83,6 +96,12 @@ install:
 		echo "not built, not installed: $$name"; \
 	    fi; \
 	done
+	@$(INSTALL) -d "$(DESTDIR)$(RELAYDIR)" && \
+	$(INSTALL) -m 644 $(RELAY) "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.new" && \
+	if [ -f "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" ]; then \
+	    ln -f "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.prev"; fi && \
+	mv -f "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.new" "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" && \
+	echo "installed $(DESTDIR)$(RELAYDIR)/xpra-relay.so"
 
 # takes away exactly the files "make install" puts there
 uninstall:
@@ -92,6 +111,10 @@ uninstall:
 		if [ -f "$$f" ]; then unlink "$$f" && echo "removed $$f"; fi; \
 	    done; \
 	done
+	@for f in "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.prev"; do \
+	    if [ -f "$$f" ]; then unlink "$$f" && echo "removed $$f"; fi; \
+	done; \
+	rmdir "$(DESTDIR)$(RELAYDIR)" 2>/dev/null || :
 
 list_defines:
 	$(CC) $(CPPFLAGS) $(CFLAGS) -x c -E -dM /dev/null | sort

@@ -1,0 +1,16 @@
+/*
+ * xpra-relay.map - the version script of the Xpra relay module: it exports
+ * its entry point and nothing else (see xpra_mod.h), so that its calls to
+ * itself bind inside it and nothing of it stands in for a name of the
+ * server's.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+ *
+ * This is free software; you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free
+ * Software Foundation; either version 2 of the License, or (at your
+ * option) any later version.  It is distributed WITHOUT ANY WARRANTY; see
+ * the file LICENCE.TXT.
+ */
+{ global: xpraRelayEntry; local: *; };

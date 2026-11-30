@@ -21,6 +21,7 @@ import ctypes
 import ctypes.util
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -258,6 +259,107 @@ def xdpyinfo_answers(srv, seconds=5.0):
     except subprocess.TimeoutExpired:
         return False
     return r.returncode == 0
+
+
+def built_relay(ctx):
+    """The Xpra relay the server under test loads by default: ../lib/tightvnc/xpra-relay.so beside it
+    (installed), else hw/vnc/xpra-relay.so (the build tree).  Skip if neither is there."""
+    d = os.path.dirname(os.path.realpath(ctx.xvnc))
+    for path in (os.path.join(d, "..", "lib", "tightvnc", "xpra-relay.so"), os.path.join(d, "hw", "vnc", "xpra-relay.so")):
+        if os.path.exists(path):
+            return path
+    raise Skip("no Xpra relay beside %s" % ctx.xvnc)
+
+
+def relay_copy(src, dst):
+    """A copy of a relay at dst, always a new inode, of mode 0644: what an installed root:root 0755
+    server accepts too (a file no more writable than the executable)."""
+    shutil.copyfile(src, dst + ".tmp")
+    os.chmod(dst + ".tmp", 0o644)
+    os.rename(dst + ".tmp", dst)
+    return dst
+
+
+def private_dir(path, mode=0o755):
+    """A directory for a relay, with exactly this mode: a plain mkdir in tests/out (setgid, group dev,
+    umask 0002 on clevo-lx) would be writable by its group, which an installed server refuses."""
+    os.mkdir(path)
+    os.chmod(path, mode)
+    return path
+
+
+def tree_server(ctx):
+    """Is the server under test this tree's?  Checks that compare it with the tree hold only then."""
+    return os.path.realpath(ctx.xvnc) == os.path.realpath(DEFAULT_XVNC)
+
+
+def relay_info(srv, tcp=False):
+    """What an information request is told of the relay: the hello's tightvnc, tightvnc.relay,
+    tightvnc.relay.load and tightvnc.relay.file (None for any it lacks)."""
+    c = srv.client(tcp=tcp)
+    try:
+        c.hello(request="info")
+        c.pump(5, lambda c: c.closed)
+    finally:
+        c.close()
+    hello = c.server or {}
+    return {k: hello.get(k) for k in ("tightvnc", "tightvnc.relay", "tightvnc.relay.load", "tightvnc.relay.file")}
+
+
+def relay_stub(ctx, mode, cflags=()):
+    """tests/relay_stub.c built in MODE (see there), as a file of mode 0644 in the test's directory.
+    Skip without cc, or when cc cannot build with these flags (no libasan for -fsanitize=address)."""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        raise Skip("no C compiler")
+    out = os.path.join(ctx.dir, "stub-%d%s.so" % (mode, "".join(f.replace("=", "-") for f in cflags)))
+    r = subprocess.run([cc, "-shared", "-fPIC", "-I" + WIRE_SRC, "-DMODE=%d" % mode] + list(cflags) +
+                       ["-o", out, os.path.join(HERE, "relay_stub.c")], capture_output=True, text=True)
+    if r.returncode and cflags:
+        raise Skip("cc cannot build with %s: %s" % (" ".join(cflags), r.stderr[-200:]))
+    expect(r.returncode == 0, "tests/relay_stub.c does not compile: " + r.stderr[-600:])
+    os.chmod(out, 0o644)
+    return out
+
+
+def hold_x_fds(srv):
+    """Raw connections to the server's X socket that send nothing, opened until the server closes one
+    at once: it refuses an X connection whose fd is at or above MAXSOCKS (128), and its fds run out
+    before its client slots.  The open ones, once every fd below 128 is seen open in the server.  The
+    server counts them as stragglers only after 60 s, longer than a test."""
+    path = "/tmp/.X11-unix/X%d" % srv.display
+    held = []
+    refused = False
+    try:
+        while not refused:
+            expect(len(held) < 300, "the server took %d connections and refused none" % len(held))
+            batch = []
+            for _ in range(16):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(path)
+                batch.append(s)
+            time.sleep(0.3)                     # the server accepts them, or closes them
+            for s in batch:
+                try:
+                    if s.recv(1, socket.MSG_DONTWAIT | socket.MSG_PEEK) == b"":
+                        refused = True
+                        s.close()
+                        continue
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    refused = True
+                    s.close()
+                    continue
+                held.append(s)
+        fds = {int(n) for n in os.listdir("/proc/%d/fd" % srv.proc.pid)}
+        missing = sorted(set(range(128)) - fds)
+        expect(not missing, "with %d connections held, the server has no fd %s" % (len(held), missing[:10]))
+    except BaseException:
+        for s in held:
+            s.close()
+        raise
+    return held
 
 
 # ---------------------------------------------------------------------------
@@ -606,37 +708,50 @@ def test_install(start, ctx):
     os.makedirs(vnc)
     shutil.copy2(os.path.join(TOP, "Makefile"), tree)
     stand_ins = {"Xvnc/programs/Xserver/Xvnc": 0o755, "Xvnc/programs/Xserver/Xvnc.man": 0o644,
-                 "vncserver": 0o755, "vncserver.man": 0o644}
+                 "vncserver": 0o755, "vncserver.man": 0o644,
+                 "Xvnc/programs/Xserver/hw/vnc/xpra-relay.so": 0o644}
     for name, mode in stand_ins.items():
         with open(os.path.join(tree, name), "w") as f:
             f.write("#!/bin/sh\n" if mode & 0o100 else ".TH STAND-IN 1\n")
         os.chmod(os.path.join(tree, name), mode)
-    src, obj = os.path.join(vnc, "xpra.c"), os.path.join(vnc, "xpra.o")
-    server = os.path.join(tree, "Xvnc", "programs", "Xserver", "Xvnc")
-    for path in (src, obj):
-        open(path, "w").close()
+    # an object of the server's, and one of the relay's (xpra.pic.o: in the relay, not the server)
+    paths = {"src": os.path.join(vnc, "init.c"), "obj": os.path.join(vnc, "init.o"),
+             "picsrc": os.path.join(vnc, "xpra.c"), "pic": os.path.join(vnc, "xpra.pic.o"),
+             "server": os.path.join(tree, "Xvnc", "programs", "Xserver", "Xvnc"),
+             "relay": os.path.join(vnc, "xpra-relay.so")}
+    for key in ("src", "obj", "picsrc", "pic"):
+        open(paths[key], "w").close()
     t = time.time() - 100
+    # all built, the relay after the server (as when it alone was built again)
+    built = {"src": 0, "obj": 10, "server": 20, "picsrc": 0, "pic": 22, "relay": 25}
 
     def times(**when):
-        for path, at in ((src, when["src"]), (obj, when["obj"]), (server, when["server"])):
-            os.utime(path, (t + at, t + at))
+        for key, at in dict(built, **when).items():
+            if os.path.exists(paths[key]):
+                os.utime(paths[key], (t + at, t + at))
 
     def install(dest):
         return subprocess.run(["make", "-C", tree, "install", "DESTDIR=" + dest, "PREFIX=/usr/local"],
                               capture_output=True, text=True)
 
-    times(src=0, obj=10, server=20)
+    times()
     open(os.path.join(vnc, "unused.c"), "w").close()        # newer than all, but compiled into nothing
     r = install(os.path.join(ctx.dir, "fresh"))
     expect(r.returncode == 0, "make install, all built: " + (r.stdout + r.stderr)[-400:])
-    for when, what in (({"src": 30, "obj": 10, "server": 20}, "has changed since it was compiled"),
-                       ({"src": 0, "obj": 30, "server": 20}, "did not finish")):
-        times(**when)
+    for case, when, what in (("init.c newer than init.o", {"src": 30}, "has changed since it was compiled"),
+                             ("init.o newer than Xvnc", {"obj": 30}, "did not finish"),
+                             ("xpra.c newer than xpra.pic.o", {"picsrc": 30}, "has changed since it was compiled"),
+                             ("xpra.pic.o newer than the relay", {"pic": 30}, "did not finish"),
+                             ("the relay removed", None, "has not been built")):
+        if when is None:
+            os.rename(paths["relay"], paths["relay"] + ".away")
+        times(**(when or {}))
         stale = os.path.join(ctx.dir, "stale")
         r = install(stale)
         expect(r.returncode != 0 and what in r.stdout + r.stderr,
-               "make install with times %s: %s" % (when, (r.stdout + r.stderr)[-400:]))
-        expect(not os.path.exists(stale), "make install put things in all the same")
+               "make install with %s: %s" % (case, (r.stdout + r.stderr)[-400:]))
+        expect(not os.path.exists(stale), "make install with %s put things in all the same" % case)
+    os.rename(paths["relay"] + ".away", paths["relay"])
 
     # The real tree: what is built goes in, under the names the script runs.
     # Where, said on the command line: PREFIX may be in the environment, or
@@ -658,6 +773,17 @@ def test_install(start, ctx):
         script = f.read()
     expect("$buildId = '%s';" % tree_id in script and "@BUILD_ID@" not in script,
            "the installed tightvncserver was not given the build %s" % tree_id)
+    # the X server's Xpra relay, where the installed server looks for it; installed again, the one
+    # it replaces is kept as .prev
+    relay = os.path.join(dest, "usr", "local", "lib", "tightvnc", "xpra-relay.so")
+    expect(os.path.isfile(relay) and os.stat(relay).st_mode & 0o7777 == 0o644,
+           "the relay was not installed with mode 0644: %s" % r.stdout[-400:])
+    first = os.stat(relay).st_ino
+    r = subprocess.run(["make", "-C", TOP, "install", "DESTDIR=" + dest, "PREFIX=/usr/local"],
+                       capture_output=True, text=True)
+    expect(r.returncode == 0, "make install, again: " + (r.stdout + r.stderr)[-600:])
+    expect(os.path.isfile(relay + ".prev") and os.stat(relay + ".prev").st_ino == first and
+           os.stat(relay).st_ino != first, "a second install did not keep the relay it replaced as .prev")
 
     # a home directory of its own, with a short name: the socket goes in it
     home = tempfile.mkdtemp(prefix="tvnc-")
@@ -699,6 +825,11 @@ def test_install(start, ctx):
         expect(wait_for(lambda: c.pump(0.2) and c.find(cls="XClock"), 8),
                "the session's window did not reach the Xpra client: %r" % list(c.windows.values()))
         c.close()
+        # the installed server loaded the installed relay
+        logs = "".join(open(os.path.join(home, ".vnc", f), errors="replace").read()
+                       for f in os.listdir(os.path.join(home, ".vnc")) if f.endswith(".log"))
+        expect("relay loaded from %s (" % os.path.realpath(relay) in logs,
+               "the session's server did not load %s: %s" % (relay, logs[-600:]))
         k = subprocess.run([os.path.join(bindir, "tightvncserver"), "-kill", ":%d" % n],
                            env=env, capture_output=True, text=True, timeout=30)
         started = False
@@ -710,6 +841,14 @@ def test_install(start, ctx):
             subprocess.run([os.path.join(bindir, "tightvncserver"), "-kill", ":%d" % n],
                            env=env, capture_output=True, timeout=30)
         shutil.rmtree(home, ignore_errors=True)
+
+    # and uninstall takes the relay away, the one kept and the directory too
+    r = subprocess.run(["make", "-C", TOP, "uninstall", "DESTDIR=" + dest, "PREFIX=/usr/local"],
+                       capture_output=True, text=True)
+    expect(r.returncode == 0, "make uninstall: " + (r.stdout + r.stderr)[-600:])
+    expect(not os.path.exists(os.path.dirname(relay)), "make uninstall left %s: %s" %
+           (os.listdir(os.path.dirname(relay)) if os.path.isdir(os.path.dirname(relay)) else relay,
+            r.stdout[-400:]))
 
 
 def git_head():
@@ -962,6 +1101,13 @@ def test_version(start, ctx):
     c.pump(5, lambda c: c.closed)
     expect(c.server is not None and c.server.get("tightvnc") == "%s (build %s)" % (release, build),
            "the Xpra hello: tightvnc=%r" % (c.server or {}).get("tightvnc"))
+    # the relay it loaded, the first: this tree's server has this tree's relay, of the same build
+    expect(c.server.get("tightvnc.relay.load") == 1, "the Xpra hello: tightvnc.relay.load=%r" %
+           c.server.get("tightvnc.relay.load"))
+    if tree_server(ctx):
+        expect(c.server.get("tightvnc.relay") == c.server.get("tightvnc"),
+               "the Xpra hello: tightvnc.relay=%r, tightvnc=%r" % (c.server.get("tightvnc.relay"),
+                                                                   c.server.get("tightvnc")))
 
     # the tree's script: its release, the build of this checkout, then the
     # line of the Xtightvnc it runs
@@ -1376,6 +1522,42 @@ def test_xpra_close_during_grab(start, ctx):
         # test, which ends this connection too
         if answers:
             x.close()
+
+
+def test_xpra_fd_limit(start, ctx):
+    """an Xpra connection whose fd is not below MAXSOCKS is refused at once, and said once; the server goes on"""
+    need("xclock", "xdpyinfo")
+    srv = start()
+    srv.run("xclock", "-geometry", "120x120+10+10")
+    expect(wait_for(lambda: (ask_apps(srv) or {}).get("applications"), 8), "xclock did not start: " + srv.tail())
+    # every fd below 128 an X connection's: the next connection gets one the main select never watches
+    held = hold_x_fds(srv)
+    try:
+        for tcp in (False, True):
+            s = socket.socket(socket.AF_INET if tcp else socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(("127.0.0.1", srv.xpra_port) if tcp else srv.socket)
+            s.settimeout(1.0)
+            try:
+                closed = s.recv(1) == b""
+            except ConnectionResetError:
+                closed = True
+            except socket.timeout:
+                closed = False
+            finally:
+                s.close()
+            expect(closed, "the %s connection was not closed within 1 s: %s" % ("TCP" if tcp else "unix", srv.tail()))
+    finally:
+        for s in held:
+            s.close()
+    with open(srv.log, errors="replace") as f:
+        lines = [line for line in f if "refused an Xpra connection" in line]
+    found = [re.search(r"fd (\d+) is not below MAXSOCKS \(128\)", line) for line in lines]
+    expect(len(lines) == 1 and found[0] and int(found[0].group(1)) >= 128,
+           "the refusals were logged as %r" % lines)
+    expect(xdpyinfo_answers(srv, 5), "with the X connections closed, the server does not answer xdpyinfo")
+    c = srv.client()
+    c.attach()
+    expect(c.find(cls="XClock"), "the client attached afterwards has %r" % list(c.windows.values()))
 
 
 def test_server_reset(start, ctx):
@@ -2777,6 +2959,298 @@ def test_titles(start, ctx):
         expect(not loc or "Часы" in got.values(), "xclock's window: %r" % list(got.values()))
     finally:
         x.close()
+
+
+# ---------------------------------------------------------------------------
+# the Xpra relay as a module the server loads (hw/vnc/xpra_mod.h)
+
+# what the relay must never use: hw/vnc/Makefile's RELAY_FORBIDDEN, held here as well, so that a
+# name dropped from the Makefile does not drop out of the test
+RELAY_FORBIDDEN = (
+    "AddCallback|DeleteCallback|DeleteCallbackList|CallCallbacks|RegisterBlockAndWakeupHandlers|"
+    "RemoveBlockAndWakeupHandlers|TimerSet|TimerCancel|TimerFree|TimerForce|TimerCheck|AddEnabledDevice|"
+    "RemoveEnabledDevice|QueueWorkProc|CreateNewResourceType|CreateNewResourceClass|"
+    "Allocate[A-Za-z]*Private[A-Za-z]*|AddExtension|AddInputDevice|Register[A-Za-z]*Device|"
+    "Init[A-Za-z]*DeviceStruct|RegisterFPEFunctions|OsSignal|signal|sigaction|sigprocmask|pthread_sigmask|"
+    "bsd_signal|__sysv_signal|sigset|atexit|__cxa_atexit|on_exit|pthread_atfork|pthread_create|fork|vfork|"
+    "system|popen|execl|execle|execlp|execv|execve|execvp|dlopen|dlmopen|dlclose|exit|_exit|_Exit|abort|"
+    "__assert_fail|FatalError|UseMsg|GiveUp|AbortServer|close|close_range|closefrom|dup2|dup3|ProcVector|"
+    "SwappedProcVector|InitialVector|EventSwapVector|ReplySwapVector|k5_Vector|ClientStateCallback|xpra.*")
+
+RELEASE = "TightVNC-1.3.11"
+
+
+def is_build(build):
+    """Is this what a build is called: 7 hex digits, maybe -dirty or -unchecked after; or unknown."""
+    sha, _, rest = build.partition("-")
+    return build == "unknown" or (len(sha) == 7 and all(c in "0123456789abcdef" for c in sha) and
+                                  rest in ("", "dirty", "unchecked"))
+
+
+def tree_build():
+    """The build this tree's server and relay are compiled with (hw/vnc/buildid.h)."""
+    with open(os.path.join(WIRE_SRC, "buildid.h")) as f:
+        for line in f:
+            if line.startswith("#define XVNCBUILD "):
+                return line.split('"')[1]
+    raise AssertionError("hw/vnc/buildid.h names no build")
+
+
+def server_build(xvnc):
+    """The build an Xvnc says it is (-version)."""
+    r = subprocess.run([xvnc, "-version"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    prefix = "Xvnc version %s (build " % RELEASE
+    expect(r.stderr.startswith(prefix), "Xvnc -version: %r" % r.stderr)
+    return r.stderr.strip()[len(prefix):-1]
+
+
+def loaded_line(srv):
+    """The log's "relay loaded from" line, or ""."""
+    with open(srv.log, errors="replace") as f:
+        return next((line for line in f if "xpra: relay loaded from " in line), "")
+
+
+def test_relay_identity(start, ctx):
+    """the relay comes from -xpramodule or beside the server; the hello says the server's build and the relay's"""
+    server = server_build(ctx.xvnc)
+    copy = relay_copy(built_relay(ctx), os.path.join(ctx.dir, "relay.so"))
+    srv = start(args=["-xpramodule", copy])
+    info = relay_info(srv)
+    expect(info["tightvnc"] == "%s (build %s)" % (RELEASE, server),
+           "tightvnc is %r, the server's -version says build %s" % (info["tightvnc"], server))
+    relay = info["tightvnc.relay"] or ""
+    expect(relay.startswith(RELEASE + " (build ") and relay.endswith(")"), "tightvnc.relay is %r" % relay)
+    build = relay[len(RELEASE + " (build "):-1]
+    if tree_server(ctx):
+        expect(build == tree_build(), "the tree's relay says build %s, the tree is %s" % (build, tree_build()))
+    else:
+        expect(is_build(build), "tightvnc.relay names no build: %r" % relay)
+    st = os.stat(copy)
+    expect(info["tightvnc.relay.file"] == "%d:%d" % (st.st_dev, st.st_ino),
+           "tightvnc.relay.file is %r, the copy given with -xpramodule is %d:%d (the default relay is %r)" %
+           (info["tightvnc.relay.file"], st.st_dev, st.st_ino,
+            "%d:%d" % (os.stat(built_relay(ctx)).st_dev, os.stat(built_relay(ctx)).st_ino)))
+    expect(info["tightvnc.relay.load"] == 1, "tightvnc.relay.load is %r" % info["tightvnc.relay.load"])
+    line = loaded_line(srv)
+    expect("relay loaded from %s (" % os.path.realpath(copy) in line and ", load 1)" in line,
+           "the log's line: %r" % (line or srv.tail(5)))
+    note = "the X server itself is build %s" % server
+    expect((note in line) == (build != server),
+           "relay build %s, server build %s, and the log's line %s the note: %r" %
+           (build, server, "has" if note in line else "lacks", line))
+
+    # no -xpramodule: the relay beside the server
+    srv2 = start()
+    line = loaded_line(srv2)
+    expect("relay loaded from %s (" % os.path.realpath(built_relay(ctx)) in line,
+           "the default server's line: %r, its relay is %s" % (line or srv2.tail(5), built_relay(ctx)))
+
+    # -help needs no relay: from the server, and from a copy of it with none beside it
+    lone = private_dir(os.path.join(ctx.dir, "lone"), 0o700)
+    shutil.copy2(ctx.xvnc, os.path.join(lone, "Xvnc"))
+    for xvnc in (ctx.xvnc, os.path.join(lone, "Xvnc")):
+        r = subprocess.run([xvnc, "-help"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        for opt in ("-xpramodule", "-xprasocket"):
+            expect(opt + " " in r.stderr, "%s -help does not list %s: %s" % (xvnc, opt, r.stderr[-400:]))
+
+
+def test_relay_refused_at_start(start, ctx):
+    """a relay that may not be loaded stops the server as it starts, saying why, and leaves nothing behind"""
+    relay = built_relay(ctx)
+    cases = [("-xpramodule /nonexistent", "/nonexistent", ["/nonexistent: No such file or directory"])]
+
+    p = relay_copy(relay, os.path.join(ctx.dir, "w666.so"))
+    os.chmod(p, 0o666)
+    cases.append(("a relay of mode 0666", p, ["%s can be written by others" % os.path.realpath(p)]))
+    for mode in (0o777, 0o1777):
+        d = private_dir(os.path.join(ctx.dir, "d%o" % mode), mode)
+        p = relay_copy(relay, os.path.join(d, "relay.so"))
+        cases.append(("a relay in a directory of mode %o" % mode, p,
+                      ["the directory %s can be written by others" % os.path.realpath(d)]))
+    p = os.path.join(ctx.dir, "fifo.so")
+    os.mkfifo(p, 0o644)
+    cases.append(("a FIFO", p, ["%s is not a regular file" % os.path.realpath(p)]))
+    p = os.path.join(ctx.dir, "text.so")
+    with open(p, "wb") as f:
+        f.write((b"not an ELF\n" * 500)[:5000])
+    os.chmod(p, 0o644)
+    cases.append(("5000 bytes that are not ELF", p, ["%s is not a shared object for this machine" % os.path.realpath(p)]))
+    xvnc_needs = subprocess.run(["readelf", "-d", ctx.xvnc], capture_output=True, text=True).stdout \
+        if shutil.which("readelf") else ""
+    asan = None
+    if "libasan" not in xvnc_needs:
+        try:
+            asan = relay_stub(ctx, 10, ["-fsanitize=address"])
+        except Skip:
+            pass
+    if asan:
+        needed = subprocess.run(["readelf", "-d", asan], capture_output=True, text=True).stdout
+        lib = next((w.strip("[]") for w in needed.split() if w.startswith("[libasan")), "libasan")
+        cases.append(("an AddressSanitizer relay", asan,
+                      ["%s needs %s, which this X server does not use" % (os.path.realpath(asan), lib)]))
+    # a server with no relay beside it: both places are named
+    lone = private_dir(os.path.join(ctx.dir, "lone"), 0o700)
+    shutil.copy2(ctx.xvnc, os.path.join(lone, "Xvnc"))
+    cases.append(("an Xvnc with no relay beside it", None,
+                  ["neither %s/../lib/tightvnc/xpra-relay.so nor %s/hw/vnc/xpra-relay.so exists" %
+                   (os.path.realpath(lone), os.path.realpath(lone))]))
+
+    sockdir = tempfile.mkdtemp(prefix="tvnc-")
+    try:
+        for what, module, whys in cases:
+            n = free_display()
+            sock = os.path.join(sockdir, "xpra-%d.sock" % n)
+            xvnc = os.path.join(lone, "Xvnc") if module is None else ctx.xvnc
+            cmd = [xvnc, ":%d" % n, "-nolisten", "tcp", "-localhost", "-rfbport", str(free_port()),
+                   "-xprasocket", sock] + (["-xpramodule", module] if module else [])
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+                rc, err = r.returncode, r.stderr
+            except subprocess.TimeoutExpired as e:
+                rc, err = None, e.stderr or ""
+                if isinstance(err, bytes):
+                    err = err.decode(errors="replace")
+            left = [p for p in ("/tmp/.X%d-lock" % n, "/tmp/.X11-unix/X%d" % n, sock) if os.path.exists(p)]
+            for p in left:
+                os.unlink(p)
+            expect(rc is not None, "%s: the server did not stop within 10 s: %s" % (what, err[-300:]))
+            expect(rc != 0, "%s: the server ran: %s" % (what, err[-300:]))
+            expect("cannot load the Xpra relay" in err, "%s: stderr says %s" % (what, err[-400:]))
+            for why in whys:
+                expect(why in err, "%s: not %r in %s" % (what, why, err[-400:]))
+            expect("ASan runtime" not in err, "%s: the server died inside dlopen: %s" % (what, err[-300:]))
+            expect(not left, "%s: left behind %s" % (what, " and ".join(left)))
+    finally:
+        shutil.rmtree(sockdir, ignore_errors=True)
+
+    # and a good one, in a directory no one else can enter
+    d = private_dir(os.path.join(ctx.dir, "good"), 0o700)
+    srv = start(args=["-xpramodule", relay_copy(relay, os.path.join(d, "relay.so"))])
+    expect("relay loaded from %s/relay.so (" % os.path.realpath(d) in loaded_line(srv), "the good relay: %s" % srv.tail(5))
+
+
+def nm_names(path, *opts):
+    """The names nm -D lists for a file, without their versions: {name: has a version}."""
+    r = subprocess.run(["nm", "-D"] + list(opts) + [path], capture_output=True, text=True)
+    expect(r.returncode == 0, "nm -D %s: %s" % (path, r.stderr))
+    names = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if not parts or (opts == ("--undefined-only",) and parts[0] != "U"):
+            continue
+        name = parts[-1]
+        names[name.split("@")[0]] = "@" in name
+    return names
+
+
+def needed(path):
+    """The libraries a file needs (readelf -d)."""
+    r = subprocess.run(["readelf", "-d", path], capture_output=True, text=True)
+    return [line.split("[", 1)[1].split("]", 1)[0] for line in r.stdout.splitlines() if "(NEEDED)" in line]
+
+
+def test_relay_symbols(start, ctx):
+    """the relay exports its entry alone and uses nothing forbidden; Xvnc exports what it needs, and nothing a library has"""
+    need("nm", "readelf", "ldd")
+    relay, xvnc = built_relay(ctx), ctx.xvnc
+    exported = nm_names(relay, "--defined-only")
+    expect(set(exported) == {"xpraRelayEntry"}, "the relay exports %s" % sorted(exported))
+    undefined = nm_names(relay, "--undefined-only")
+    forbidden = re.compile("(%s)$" % RELAY_FORBIDDEN)
+    bad = sorted(n for n in undefined if forbidden.match(n))
+    expect(not bad, "the relay uses %s (see xpra_mod.h)" % bad)
+
+    # the relay's libraries are Xvnc's own, already loaded when it is
+    xvnc_needs, relay_needs = needed(xvnc), needed(relay)
+    expect(set(relay_needs) <= set(xvnc_needs), "the relay needs %s, Xvnc %s" % (relay_needs, xvnc_needs))
+    libs = {}
+    for line in subprocess.run(["ldd", xvnc], capture_output=True, text=True).stdout.splitlines():
+        if "=>" in line and "/" in line.split("=>", 1)[1]:
+            name, path = line.split("=>", 1)
+            libs[name.strip()] = path.split()[0]
+    in_libs = set()
+    for lib in relay_needs:
+        expect(lib in libs, "ldd %s does not list %s" % (xvnc, lib))
+        in_libs |= set(nm_names(libs[lib], "--defined-only"))
+
+    # every name the relay takes from the server is there, exported
+    xvnc_names = nm_names(xvnc, "--defined-only")
+    from_server = {n for n, versioned in undefined.items() if not versioned} - in_libs
+    missing = sorted(n for n in from_server if n not in xvnc_names)
+    expect(not missing, "Xvnc does not export %s, which the relay uses" % missing)
+    if tree_server(ctx):
+        with open(os.path.join(WIRE_SRC, "relay.ldflags")) as f:
+            required = {line.strip().split("=", 1)[1] for line in f if line.strip()}
+        expect(required == from_server, "relay.ldflags requires %s more and %s less than the relay needs" %
+               (sorted(required - from_server), sorted(from_server - required)))
+        relay_ldflags_toy(ctx)
+
+    # the wire code is the relay's alone, and Xvnc's own names stand in for no library's
+    wire = sorted(n for n in xvnc_names if re.match(r"(xw[A-Z]|xpraMod)", n))
+    expect(not wire, "Xvnc defines %s" % wire[:10])
+    clash = set()
+    for path in libs.values():
+        clash |= {n for n in nm_names(path, "--defined-only") if n in xvnc_names and not xvnc_names[n]}
+    expect(not clash, "Xvnc exports names its libraries define: %s" % sorted(clash)[:10])
+
+
+def relay_ldflags_toy(ctx):
+    """hw/vnc/Makefile's relay.ldflags rule, on a relay that calls crc32 (zlib's, with no version),
+    sqrt (libm's) and MakeAtom: only the server's name is required of Xvnc."""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not cc or not shutil.which("make"):
+        return
+    with open(os.path.join(WIRE_SRC, "Makefile")) as f:
+        lines = f.read().splitlines()
+    libs = next(line for line in lines if line.startswith("RELAY_LIBS = "))
+    i = lines.index("relay.ldflags: $(RELAY)")
+    j = i + 1
+    while j < len(lines) and lines[j].startswith("\t"):
+        j += 1
+    toy = os.path.join(ctx.dir, "toy")
+    private_dir(toy, 0o700)
+    with open(os.path.join(toy, "toy.c"), "w") as f:
+        f.write("#include <math.h>\n#include <zlib.h>\n"
+                "extern unsigned long MakeAtom(char *, unsigned, int);\n"
+                "double toy(double x) { return sqrt(x) + crc32(0L, 0, 0) + MakeAtom(\"toy\", 3, 1); }\n")
+    # linked as the relay is, with RELAY_LIBS
+    r = subprocess.run([cc, "-shared", "-fPIC", "-o", os.path.join(toy, "toy.so"), os.path.join(toy, "toy.c")] +
+                       libs.split("=", 1)[1].split(), capture_output=True, text=True)
+    expect(r.returncode == 0, "the toy relay does not build: " + r.stderr[-300:])
+    with open(os.path.join(toy, "Makefile"), "w") as f:
+        f.write("%s\nRELAY = toy.so\n\n%s\n" % (libs, "\n".join(lines[i:j])))
+    r = subprocess.run(["make", "-C", toy, "CC=" + cc, "relay.ldflags"], capture_output=True, text=True)
+    expect(r.returncode == 0, "the relay.ldflags rule on the toy relay: " + (r.stdout + r.stderr)[-400:])
+    with open(os.path.join(toy, "relay.ldflags")) as f:
+        got = f.read()
+    expect(got == "-Wl,--require-defined=MakeAtom\n", "the relay.ldflags rule on a relay that calls crc32, "
+           "sqrt and MakeAtom gives %r" % got)
+
+
+def test_relay_exit_quiet(start, ctx):
+    """at exit the server calls nothing of the relay: one whose detach aborts does not stop a clean exit"""
+    need("xclock")
+    stub = relay_stub(ctx, 18)
+    # not through start(): the server is to exit, which there counts as dying
+    srv = Server(ctx.xvnc, ctx.dir, args=["-xpramodule", stub])
+    try:
+        srv.run("xclock", "-geometry", "100x100+10+10")
+        time.sleep(1.0)
+        expect(srv.alive(), "the server died: " + srv.tail())
+        srv.proc.send_signal(signal.SIGTERM)
+        try:
+            rc = srv.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            rc = None
+        left = [p for p in ("/tmp/.X%d-lock" % srv.display, "/tmp/.X11-unix/X%d" % srv.display, srv.socket)
+                if os.path.exists(p)]
+        for p in left:
+            if p != srv.socket:
+                os.unlink(p)
+        expect(rc == 0, "after SIGTERM the server's status is %r: %s" % (rc, srv.tail()))
+        expect(not left, "after SIGTERM the server left %s behind" % " and ".join(left))
+    finally:
+        srv.stop()
 
 
 TESTS = [(name[5:], fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]

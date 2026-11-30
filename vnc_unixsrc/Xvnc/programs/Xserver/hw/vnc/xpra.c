@@ -28,6 +28,14 @@
  * sent the list of the applications that have windows ("applications"),
  * and chooses ("select-applications").  The windows of the others are
  * followed but not sent.
+ *
+ * This is the relay module, xpra-relay.so, which the X server loads at
+ * start-up (xpra_core.c, xpra_load.c; the interface is xpra_mod.h).  What
+ * must outlive it is the core's: the command line, the listening sockets,
+ * the application table and its ids, the instance, the timer, the four
+ * request handlers watched, and every fd the main select watches for it.
+ * It reaches them through the services of xpra_mod.h, and never closes an
+ * fd, makes a registration or keeps a pointer to itself in the server.
  */
 
 /*
@@ -49,46 +57,26 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
-#include <pwd.h>
 #include <sys/types.h>
 #include <sys/time.h>
-#include <sys/stat.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#include "scrnintstr.h"
-#include "windowstr.h"
-#include "regionstr.h"
-#include "propertyst.h"
-#include "inputstr.h"
-#include "dixstruct.h"
-#include "colormapst.h"
-#include "cursorstr.h"
-#include "servermd.h"
-#include "Xatom.h"
-#include "rfb.h"	/* and osdep.h: the socket of a client's connection */
-#include "input.h"
-#include "mipointer.h"
-#include "sprite.h"
-#include "selection.h"
+/*
+ * The server headers this module reads come through xpra_abi.h, in this
+ * file's order (scrnintstr.h ... selection.h, then resource.h): several
+ * have no guard against being included twice (rfb.h, osdep.h, sprite.h).
+ */
+#include "xpra_abi.h"	/* the layout of the server's structures read here */
+#include "xpra_mod.h"	/* the core and this module; not xpra.h, the core's */
 #include "buildid.h"	/* XVNCRELEASE, XVNCBUILD: written by the Makefile */
-#include "xpra.h"
+#include "relaydigest.h"	/* XPRA_HEADER_DIGEST: written by the Makefile */
 #include "xpra_wire.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
-#endif
-
-/* who is at the other end of a unix socket: struct ucred, by another name */
-#if defined(__linux__) && defined(SO_PEERCRED)
-typedef struct {
-    pid_t pid;
-    uid_t uid;
-    gid_t gid;
-} XpraPeerCred;
 #endif
 
 extern WindowPtr *WindowTable;
@@ -99,7 +87,6 @@ extern char *desktopName;
 
 #define XPRA_MAX_FIRST_PACKET	(1024 * 1024)	  /* before the hello */
 #define XPRA_MAX_PACKET		(32 * 1024 * 1024)
-#define XPRA_MAX_BACKLOG	(192 * 1024 * 1024) /* unsent output */
 #define XPRA_READ_AT_ONCE	(4 * 1024 * 1024)
 #define XPRA_BAND_BYTES		(1024 * 1024)	  /* pixels in one packet */
 #define XPRA_DEFER_MS		20	/* from a change to sending it */
@@ -114,7 +101,6 @@ extern char *desktopName;
 #define XPRA_MAX_APPS		512	/* in one list */
 #define XPRA_MAX_CHOICES	1024	/* ids read from one select-applications */
 #define XPRA_MAX_TYPES		16	/* window types listed for one application */
-#define XPRA_MAX_COMMAND	512	/* bytes of a command line */
 
 /* WM_STATE: what a window manager has done with a window */
 #define XPRA_NORMAL_STATE	1
@@ -174,20 +160,20 @@ typedef struct _XpraWin {
 
 /*
  * An application is an X client connection, known by the client index:
- * filled in when the connection is set up (xpraClientState), emptied when
- * it closes.  A window whose connection was not seen (a client whose
- * resources were kept after it left) gets one when it is first found, with
- * nothing known of who made it.
+ * the core fills in its XpraApp (xpra_mod.h) when the connection is set
+ * up, and empties it when it closes.  A window whose connection was not
+ * seen (a client whose resources were kept after it left) gets one when it
+ * is first found, with nothing known of who made it.
+ *
+ * What the UI client made of it is this module's own, by client index:
+ * kept for the application whose id it was set for, and reset when the
+ * entry holds another (ids are never used twice in a process).
  */
 typedef struct {
-    int id;			/* 0: empty.  Never the same twice in a process */
-    int pid;			/* at the other end of the socket, 0: not known */
-    int uid;
-    char command[XPRA_MAX_COMMAND + 1];
-    Bool listed;		/* has had a window that could be shown */
+    int id;			/* the application these are for */
     Bool chosen;		/* by the UI client */
     Bool helper;		/* has a window transient for a chosen one's */
-} XpraApp;
+} XpraAppUi;
 
 /* what a walk of the windows found out about one application */
 typedef struct {
@@ -201,36 +187,26 @@ typedef struct {
     Bool helper;
 } XpraAppInfo;
 
-Bool xpraEnabled = FALSE;
+/*
+ * The core's table, from prepare: its services, the listening sockets, the
+ * application table, the instance and start time, the backlog limit.
+ */
+static XpraCore *xpraCore = NULL;
+static XpraImage xpraImage;		/* the file this image came from */
+static unsigned long xpraModAbiPrint[XPRA_ABI_COUNT];	/* for the core's check */
 
-static Bool xpraUnixWanted = FALSE;	/* -xpra or -xprasocket */
-static char *xpraSocketArg = NULL;
-static int xpraPort = 0;
-
-static char xpraSocketPath[sizeof(((struct sockaddr_un *)0)->sun_path)];
-static int xpraUnixSock = -1;
-static int xpraTcpSock = -1;
-static fd_set xpraFds;
+static fd_set xpraFds;			/* the listeners and the clients */
 static int xpraMaxFd = -1;
-static Bool xpraSocketsDone = FALSE;
 
 static XpraClient *xpraClients = NULL;
 static XpraClient *xpraUI = NULL;
-/*
- * Unsent output a client may have before it is dropped.  For the tests
- * only, TIGHTVNC_TEST_XPRA_BACKLOG (bytes) makes it lower, never higher:
- * read once, see xpraInit.
- */
-static size_t xpraMaxBacklog = XPRA_MAX_BACKLOG;
 static XpraWin *xpraWins = NULL;
 static int xpraNextWid = 1;
 static int xpraFocusWid = 0;
 static int xpraButtonMask = 0;
-static time_t xpraStartTime = 0;
 
-static XpraApp xpraApps[MAXCLIENTS];	/* by client index */
-static int xpraNextAppId = 1;		/* for the life of the process */
-static char xpraInstance[17];		/* this process, in hex: made once */
+static XpraApp *xpraApps = NULL;	/* the core's, by client index */
+static XpraAppUi xpraUi[MAXCLIENTS];	/* by client index */
 static Bool xpraAllChosen = TRUE;	/* every application is shown */
 static XpraAppInfo xpraInfo[MAXCLIENTS];	/* filled by xpraGather */
 static unsigned long xpraAppsKey;	/* of what it found: who is listed, */
@@ -238,7 +214,6 @@ static unsigned long xpraAppsHash;	/* ...and everything the list says */
 
 static RegionRec xpraDamage;		/* changed since the last flush */
 static Bool xpraDamageValid = FALSE;
-static OsTimerPtr xpraTimer = NULL;
 static Bool xpraTimerSet = FALSE;
 
 /*
@@ -269,57 +244,6 @@ extern int NumCurrentSelections;
 static void xpraCloseClient(XpraClient *c, const char *why);
 static void xpraDrop(XpraClient *c, const char *why);
 static void xpraDetach(void);
-
-
-/****************************************************************************/
-/* command line */
-
-int
-xpraProcessArgument(int argc, char *argv[], int i)
-{
-    if (strcmp(argv[i], "-xpra") == 0) {
-	xpraUnixWanted = TRUE;
-	xpraEnabled = TRUE;
-	return 1;
-    }
-    if (strcmp(argv[i], "-xprasocket") == 0) {	/* -xprasocket path */
-	if (i + 1 >= argc)
-	    UseMsg();
-	xpraSocketArg = argv[i + 1];
-	xpraUnixWanted = TRUE;
-	xpraEnabled = TRUE;
-	return 2;
-    }
-    if (strcmp(argv[i], "-xpraport") == 0) {	/* -xpraport port */
-	if (i + 1 >= argc)
-	    UseMsg();
-	xpraPort = atoi(argv[i + 1]);
-	if (xpraPort < 1 || xpraPort > 65535)
-	    UseMsg();
-	xpraEnabled = TRUE;
-	return 2;
-    }
-    return 0;
-}
-
-void
-xpraUseMsg(void)
-{
-    ErrorF("-xpra                  let Xpra clients show the desktop's windows as\n"
-	   "                       well, each as a window of its own on their\n"
-	   "                       screen, with the clipboard shared; VNC viewers\n"
-	   "                       work as before.  One Xpra client at a time: a\n"
-	   "                       new one takes over.  On the unix socket\n"
-	   "                       ~/.xpra/host-display, where \"xpra attach\n"
-	   "                       :display\" (and xpra-view) look.  A client\n"
-	   "                       may choose the applications it is shown\n"
-	   "                       (xpra-view --app, --choose)\n");
-    ErrorF("-xprasocket path       the same, on this unix socket\n");
-    ErrorF("-xpraport port         the same, on this TCP port of the "
-	   "loopback\n"
-	   "                       interface (no authentication: tunnel it;\n"
-	   "                       any local user can connect)\n");
-}
 
 
 /****************************************************************************/
@@ -384,7 +308,7 @@ xpraSend(XpraClient *c)
 	xpraDrop(c, "out of memory");
 	return;
     }
-    if (c->out.len - c->outPos + xpraPkt.len > xpraMaxBacklog) {
+    if (c->out.len - c->outPos + xpraPkt.len > xpraCore->maxBacklog) {
 	xpraDrop(c, "the client does not read what it is sent");
 	return;
     }
@@ -915,6 +839,17 @@ xpraHash(unsigned long h, const void *data, size_t n)
 /****************************************************************************/
 /* applications */
 
+/* the flags of application i: reset when the slot holds another id */
+static XpraAppUi *
+xpraUiOf(int i)
+{
+    if (xpraUi[i].id != xpraApps[i].id) {
+	xpraUi[i].id = xpraApps[i].id;
+	xpraUi[i].chosen = xpraUi[i].helper = FALSE;
+    }
+    return &xpraUi[i];
+}
+
 /* the application a window belongs to (its creator), NULL if not known */
 static XpraApp *
 xpraAppAt(WindowPtr pWin)
@@ -942,7 +877,7 @@ xpraAppOf(WindowPtr pWin)
     app = &xpraApps[i];
     if (!app->id) {
 	memset(app, 0, sizeof(*app));
-	app->id = xpraNextAppId++;
+	app->id = xpraCore->newAppId();
 	app->uid = -1;
     }
     return app;
@@ -952,7 +887,8 @@ xpraAppOf(WindowPtr pWin)
 static Bool
 xpraChosenApp(XpraApp *app)
 {
-    return xpraAllChosen || (app && (app->chosen || app->helper));
+    return xpraAllChosen || (app && (xpraUiOf(app - xpraApps)->chosen ||
+				     xpraUiOf(app - xpraApps)->helper));
 }
 
 /*
@@ -1027,113 +963,11 @@ xpraWindowPid(XpraApp *app, WindowPtr pWin)
     return 0;
 }
 
-/*
- * A process's command line: its arguments with a space between, at most
- * XPRA_MAX_COMMAND bytes, cut where a character ends; "" if it cannot be
- * read.
- */
-static void
-xpraReadCommand(int pid, char *command)
-{
-    char path[64], buf[XPRA_MAX_COMMAND + 2];
-    size_t got = 0, i;
-    int fd;
-
-    command[0] = '\0';
-    sprintf(path, "/proc/%d/cmdline", pid);
-    fd = open(path, O_RDONLY);
-    if (fd < 0)
-	return;
-    /* a byte more than is kept: then it is known whether there is more */
-    while (got < sizeof(buf) - 1) {
-	ssize_t n = read(fd, buf + got, sizeof(buf) - 1 - got);
-
-	if (n < 0 && errno == EINTR)
-	    continue;
-	if (n <= 0)
-	    break;
-	got += (size_t)n;
-    }
-    close(fd);
-    while (got > 0 && buf[got - 1] == '\0')
-	got--;
-    got = xpraUtf8Cut((unsigned char *)buf, got, XPRA_MAX_COMMAND);
-    for (i = 0; i < got; i++) {
-	if (buf[i] == '\0')
-	    buf[i] = ' ';
-    }
-    memcpy(command, buf, got);
-    command[got] = '\0';
-}
-
-/*
- * A connection has been set up: a new application.  Who it is, is asked
- * of the socket now (later the connection may have gone), the command
- * line read now (while the process is certainly there).  For a TCP
- * connection Linux gives no pid.
- */
-static void
-xpraAppConnected(ClientPtr client)
-{
-    XpraApp *app = &xpraApps[client->index];
-    OsCommPtr oc = (OsCommPtr)client->osPrivate;
-
-    memset(app, 0, sizeof(*app));
-    app->id = xpraNextAppId++;
-    app->uid = -1;
-#if defined(__linux__) && defined(SO_PEERCRED)
-    if (oc && oc->fd >= 0) {
-	XpraPeerCred cred;
-	socklen_t len = sizeof(cred);
-
-	if (getsockopt(oc->fd, SOL_SOCKET, SO_PEERCRED, (char *)&cred,
-		       &len) == 0 && len >= sizeof(cred) && cred.pid > 0) {
-	    app->pid = (int)cred.pid;
-	    app->uid = (int)cred.uid;
-	}
-    }
-#endif
-    if (app->pid > 0)
-	xpraReadCommand(app->pid, app->command);
-}
-
-/*
- * The dix's ClientStateCallback.  Only when the connection is running is
- * its socket (osPrivate) there to be asked; otherwise the application is
- * only forgotten - nothing else, for this is also called from inside the
- * handling of an Xpra packet (close-window: CloseDownClient).
- */
-static void
-xpraClientState(CallbackListPtr *list, pointer data, pointer arg)
-{
-    ClientPtr client = ((NewClientInfoRec *)arg)->client;
-
-    if (!client || client->index <= 0 || client->index >= MAXCLIENTS)
-	return;
-    switch (client->clientState) {
-    case ClientStateRunning:
-	xpraAppConnected(client);
-	break;
-    case ClientStateInitial:
-    case ClientStateRetained:
-    case ClientStateGone:
-	memset(&xpraApps[client->index], 0, sizeof(XpraApp));
-	break;
-    default:
-	break;
-    }
-}
-
 /* a new UI client, or none: nothing is chosen (or everything is) */
 static void
 xpraChooseNone(Bool all)
 {
-    int i;
-
-    for (i = 0; i < MAXCLIENTS; i++) {
-	xpraApps[i].chosen = FALSE;
-	xpraApps[i].helper = FALSE;
-    }
+    memset(xpraUi, 0, sizeof(xpraUi));
     xpraAllChosen = all;
 }
 
@@ -1678,10 +1512,10 @@ xpraTransientForChosen(WindowPtr pWin)
     v = xpraProp32(pWin, XA_WM_TRANSIENT_FOR, &n);
     if (!v || !(pFor = xpraLookup(v[0])) || !pFor->parent)
 	return FALSE;
-    if ((app = xpraAppAt(pFor)) && app->chosen)
+    if ((app = xpraAppAt(pFor)) && xpraUiOf(app - xpraApps)->chosen)
 	return TRUE;
     app = xpraAppAt(xpraAppWindow(xpraTopLevel(pFor)));
-    return app && app->chosen;
+    return app && xpraUiOf(app - xpraApps)->chosen;
 }
 
 /*
@@ -1716,7 +1550,8 @@ xpraGather(void)
 		xpraAddTypes(in, pWin);
 	    }
 	    xpraConsider(in, pWin, !or && !transient ? 0 : 1);
-	    if (!xpraAllChosen && !app->chosen && xpraTransientForChosen(pWin))
+	    if (!xpraAllChosen && !xpraUiOf(app - xpraApps)->chosen &&
+		xpraTransientForChosen(pWin))
 		in->helper = TRUE;
 	    /* added up, so that the order of the windows does not count */
 	    item[0] = pWin->drawable.id;
@@ -1749,8 +1584,8 @@ xpraGather(void)
 	if (!app->id || !app->listed)
 	    continue;
 	item[0] = app->id;
-	item[1] = app->chosen;
-	item[2] = xpraAllChosen || app->chosen || xpraInfo[i].helper;
+	item[1] = xpraUiOf(i)->chosen;
+	item[2] = xpraAllChosen || xpraUiOf(i)->chosen || xpraInfo[i].helper;
 	h = xpraHash(h, item, sizeof(item));
     }
     xpraAppsKey = h;
@@ -1764,7 +1599,7 @@ xpraPutApp(XwBuf *b, int i, Bool info)
 {
     XpraApp *app = &xpraApps[i];
     XpraAppInfo *in = &xpraInfo[i];
-    Bool shown = xpraAllChosen || app->chosen || in->helper;
+    Bool shown = xpraAllChosen || xpraUiOf(i)->chosen || in->helper;
     int k;
 
     xwDictOpen(b);
@@ -1895,7 +1730,7 @@ xpraScan(void)
     /* who is listed, and who is a helper */
     xpraGather();
     for (i = 0; i < MAXCLIENTS; i++)
-	xpraApps[i].helper = xpraApps[i].id && xpraInfo[i].helper;
+	xpraUiOf(i)->helper = xpraApps[i].id && xpraInfo[i].helper;
 
     for (win = xpraWins; win; win = win->next)
 	win->seen = FALSE;
@@ -2344,8 +2179,9 @@ xpraSendCursor(XpraClient *c)
     xpraSend(c);
 }
 
-static CARD32
-xpraTimerCallback(OsTimerPtr timer, CARD32 now, pointer arg)
+/* the core's timer: returns when to come back, in ms (0: not) */
+static uint32_t
+xpraModTimer(uint32_t now)
 {
     XpraClient *c;
     Bool more;
@@ -2386,12 +2222,13 @@ xpraSchedule(int ms)
     if (xpraTimerSet && ms >= XPRA_IDLE_MS)
 	return;
     /* a timer waiting out the idle period is brought forward */
-    xpraTimer = TimerSet(xpraTimer, 0, (CARD32)ms, xpraTimerCallback, NULL);
+    xpraCore->timerSet((uint32_t)ms);
     xpraTimerSet = TRUE;
 }
 
-void
-xpraAddDamage(ScreenPtr pScreen, RegionPtr pRegion)
+/* a part of the screen is about to change (screen coordinates) */
+static void
+xpraModAddDamage(ScreenPtr pScreen, RegionPtr pRegion)
 {
     static Bool soon = FALSE;
 
@@ -2717,8 +2554,8 @@ xpraHandleSelect(XpraClient *c, XwValue *p)
 
     changed = all != xpraAllChosen;
     for (i = 1; i < MAXCLIENTS; i++) {
-	if (xpraApps[i].chosen != want[i]) {
-	    xpraApps[i].chosen = want[i];
+	if (xpraUiOf(i)->chosen != want[i]) {
+	    xpraUiOf(i)->chosen = want[i];
 	    /* while everything is shown, who is chosen makes no difference */
 	    if (!all)
 		changed = TRUE;
@@ -2767,15 +2604,14 @@ static Atom xpraSelTargets[XPRA_CLIP_SELECTIONS][XPRA_CLIP_MAX_TARGETS];
 static int xpraSelNTargets[XPRA_CLIP_SELECTIONS];
 
 static Bool xpraClipOn = FALSE;		/* the UI client does clipboards */
-static WindowPtr xpraSelWin = NULL;
-static XID xpraSelWinId = 0;
+/*
+ * Our window's XID, 0 if there is none: the core keeps it across a reload,
+ * and zeroes it at a server reset.  The window is looked up by it each
+ * time (xpraSelWindow), never kept: a client may destroy it.
+ */
+#define xpraSelWinId (xpraCore->selWin)
 static Atom atomTARGETS, atomTIMESTAMP, atomINCR, atomMULTIPLE, atomXPRA_SEL;
 static Atom atomATOM_PAIR;
-
-static int (*xpraOrigSetSelectionOwner)(ClientPtr) = NULL;
-static int (*xpraOrigConvertSelection)(ClientPtr) = NULL;
-static int (*xpraOrigSendEvent)(ClientPtr) = NULL;
-static int (*xpraOrigChangeProperty)(ClientPtr) = NULL;
 
 /* an application here waiting for the client's contents */
 typedef struct _XpraClipWait {
@@ -2843,6 +2679,14 @@ xpraSelEntry(Atom selection)
     return NULL;
 }
 
+/* our window, NULL if there is none (yet, or any longer) */
+static WindowPtr
+xpraSelWindow(void)
+{
+    return xpraSelWinId ? (WindowPtr)LookupIDByType(xpraSelWinId, RT_WINDOW) :
+	NULL;
+}
+
 /* our window, made when first needed (and again after a server reset) */
 static Bool
 xpraClipWindow(void)
@@ -2851,7 +2695,7 @@ xpraClipWindow(void)
     int error = 0;
     WindowPtr pWin;
 
-    if (xpraSelWin)
+    if (xpraSelWindow())
 	return TRUE;
     id = FakeClientID(0);
     pWin = CreateWindow(id, WindowTable[0], -10, -10, 1, 1, 0, InputOnly,
@@ -2860,16 +2704,26 @@ xpraClipWindow(void)
 	return FALSE;
     if (!AddResource(id, RT_WINDOW, (pointer)pWin))
 	return FALSE;
-    xpraSelWin = pWin;
-    xpraSelWinId = id;
+    xpraCore->selWin = id;
     return TRUE;
 }
 
+/*
+ * Is this a client still connected: looked for among the clients before
+ * anything of it is read, for it may have been freed.
+ */
 static Bool
 xpraClientAlive(ClientPtr client)
 {
-    return client && client->index > 0 && client->index < currentMaxClients &&
-	clients[client->index] == client && !client->clientGone;
+    int i;
+
+    if (!client)
+	return FALSE;
+    for (i = 1; i < currentMaxClients; i++) {
+	if (clients[i] == client)
+	    return !client->clientGone;
+    }
+    return FALSE;
 }
 
 static void
@@ -3147,7 +3001,7 @@ xpraClipClaim(int sel, XwValue *targets)
     }
     entry->lastTimeChanged = currentTime;
     entry->window = xpraSelWinId;
-    entry->pWin = xpraSelWin;
+    entry->pWin = xpraSelWindow();
     entry->client = NullClient;
     xpraSelOurs[sel] = TRUE;
 }
@@ -3211,6 +3065,7 @@ xpraClipFinish(Bool ok, Atom type, int format, const unsigned char *data,
     XpraClipFetch *f = xpraClipFetches;
     const char *typeName = type != None ? NameForAtom(type) : NULL;
     unsigned long n, i;
+    WindowPtr pWin;
 
     if (!f)
 	return;
@@ -3251,8 +3106,8 @@ xpraClipFinish(Bool ok, Atom type, int format, const unsigned char *data,
 	xpraClipSendNow();
     }
     /* only now: the data may be the property's */
-    if (xpraSelWin)
-	DeleteProperty(xpraSelWin, atomXPRA_SEL);
+    if ((pWin = xpraSelWindow()))
+	DeleteProperty(pWin, atomXPRA_SEL);
     xwBufFree(&f->data);
     free(f);
     xpraClipStartFetch();
@@ -3269,6 +3124,7 @@ xpraClipStartFetch(void)
 {
     XpraClipFetch *f;
     Selection *entry;
+    WindowPtr pWin;
     xEvent ev;
 
     while ((f = xpraClipFetches) && !f->started) {
@@ -3281,7 +3137,8 @@ xpraClipStartFetch(void)
 	}
 	f->started = TRUE;
 	f->deadline = GetTimeInMillis() + XPRA_CLIP_WAIT_MS;
-	DeleteProperty(xpraSelWin, atomXPRA_SEL);
+	if ((pWin = xpraSelWindow()))
+	    DeleteProperty(pWin, atomXPRA_SEL);
 	UpdateCurrentTime();
 	memset(&ev, 0, sizeof(ev));
 	ev.u.u.type = SelectionRequest;
@@ -3335,11 +3192,12 @@ xpraClipRequest(XwValue *p)
 static PropertyPtr
 xpraClipProp(void)
 {
+    WindowPtr pWin = xpraSelWindow();
     PropertyPtr pProp;
 
-    if (!xpraSelWin)
+    if (!pWin)
 	return NULL;
-    for (pProp = wUserProps(xpraSelWin); pProp; pProp = pProp->next) {
+    for (pProp = wUserProps(pWin); pProp; pProp = pProp->next) {
 	if (pProp->propertyName == atomXPRA_SEL)
 	    return pProp;
     }
@@ -3352,6 +3210,7 @@ xpraClipNotified(Atom selection, Atom target, Atom property)
 {
     XpraClipFetch *f = xpraClipFetches;
     PropertyPtr pProp;
+    WindowPtr pWin;
 
     if (!f || !f->started || f->incr || xpraSelAtom[f->sel] != selection)
 	return;
@@ -3364,7 +3223,8 @@ xpraClipNotified(Atom selection, Atom target, Atom property)
 	f->incr = TRUE;
 	f->deadline = GetTimeInMillis() + XPRA_CLIP_WAIT_MS;
 	xwBufReset(&f->data);
-	DeleteProperty(xpraSelWin, atomXPRA_SEL);
+	if ((pWin = xpraSelWindow()))
+	    DeleteProperty(pWin, atomXPRA_SEL);
 	return;
     }
     if ((unsigned long)pProp->size * (pProp->format / 8) > XPRA_CLIP_MAX) {
@@ -3381,6 +3241,7 @@ xpraClipIncrPart(void)
 {
     XpraClipFetch *f = xpraClipFetches;
     PropertyPtr pProp = xpraClipProp();
+    WindowPtr pWin;
     size_t bytes;
 
     if (!f || !f->incr || !pProp)
@@ -3402,7 +3263,8 @@ xpraClipIncrPart(void)
     f->format = pProp->format;
     xwBufAppend(&f->data, (const unsigned char *)pProp->data, bytes);
     f->deadline = GetTimeInMillis() + XPRA_CLIP_WAIT_MS;
-    DeleteProperty(xpraSelWin, atomXPRA_SEL);
+    if ((pWin = xpraSelWindow()))
+	DeleteProperty(pWin, atomXPRA_SEL);
 }
 
 /* from the timer: nobody waits for ever */
@@ -3427,13 +3289,17 @@ xpraClipExpire(void)
 	xpraClipFinish(FALSE, None, 8, NULL, 0);
 }
 
-/* ---- the four requests ---- */
+/*
+ * ---- the four requests ----
+ * The core's trampolines bring them here (through xpraModRequest), with
+ * the dix's own handlers in xpraCore->orig.
+ */
 
 static int
 xpraSetSelectionOwner(ClientPtr client)
 {
     REQUEST(xSetSelectionOwnerReq);
-    int rc = (*xpraOrigSetSelectionOwner)(client);
+    int rc = (*xpraCore->orig[XPRA_REQ_SET_SELECTION_OWNER])(client);
     int sel;
     Selection *entry;
 
@@ -3461,11 +3327,11 @@ xpraConvertSelection(ClientPtr client)
     int sel;
 
     if (client->req_len != sizeof(*stuff) >> 2 || !xpraSelWinId)
-	return (*xpraOrigConvertSelection)(client);
+	return (*xpraCore->orig[XPRA_REQ_CONVERT_SELECTION])(client);
     sel = xpraSelIndex(stuff->selection);
     entry = xpraSelEntry(stuff->selection);
     if (sel < 0 || !entry || entry->window != xpraSelWinId)
-	return (*xpraOrigConvertSelection)(client);
+	return (*xpraCore->orig[XPRA_REQ_CONVERT_SELECTION])(client);
     if (!LookupWindow(stuff->requestor, client))
 	return BadWindow;
     if (!ValidAtom(stuff->target) ||
@@ -3491,7 +3357,7 @@ xpraSendEvent(ClientPtr client)
 			     stuff->event.u.selectionNotify.property);
 	return client->noClientException;
     }
-    return (*xpraOrigSendEvent)(client);
+    return (*xpraCore->orig[XPRA_REQ_SEND_EVENT])(client);
 }
 
 static int
@@ -3506,14 +3372,18 @@ xpraChangeProperty(ClientPtr client)
 	window = stuff->window;
 	property = stuff->property;
     }
-    rc = (*xpraOrigChangeProperty)(client);
+    rc = (*xpraCore->orig[XPRA_REQ_CHANGE_PROPERTY])(client);
     if (rc == Success && xpraSelWinId && window == xpraSelWinId &&
 	property == atomXPRA_SEL)
 	xpraClipIncrPart();
     return rc;
 }
 
-/* once per server life: atoms, and the requests watched */
+/*
+ * The atoms, and nothing held or waited for: when the module is prepared,
+ * and at a server reset.  The window is left alone: its XID is the core's,
+ * which zeroes it at a reset (the window went with it).
+ */
 static void
 xpraClipInit(void)
 {
@@ -3530,21 +3400,19 @@ xpraClipInit(void)
     atomMULTIPLE = XPRA_CLIP_ATOM("MULTIPLE");
     atomATOM_PAIR = XPRA_CLIP_ATOM("ATOM_PAIR");
     atomXPRA_SEL = XPRA_CLIP_ATOM("_XPRA_SELECTION");
-    /* the window and what waited went with the reset */
-    xpraSelWin = NULL;
-    xpraSelWinId = 0;
-    xpraClipWaits = NULL;
-    xpraClipFetches = NULL;
+    /* who waited went with the reset: nobody is left to answer */
+    while (xpraClipWaits) {
+	XpraClipWait *w = xpraClipWaits;
 
-    if (!xpraOrigSetSelectionOwner) {
-	xpraOrigSetSelectionOwner = ProcVector[X_SetSelectionOwner];
-	ProcVector[X_SetSelectionOwner] = xpraSetSelectionOwner;
-	xpraOrigConvertSelection = ProcVector[X_ConvertSelection];
-	ProcVector[X_ConvertSelection] = xpraConvertSelection;
-	xpraOrigSendEvent = ProcVector[X_SendEvent];
-	ProcVector[X_SendEvent] = xpraSendEvent;
-	xpraOrigChangeProperty = ProcVector[X_ChangeProperty];
-	ProcVector[X_ChangeProperty] = xpraChangeProperty;
+	xpraClipWaits = w->next;
+	free(w);
+    }
+    while (xpraClipFetches) {
+	XpraClipFetch *f = xpraClipFetches;
+
+	xpraClipFetches = f->next;
+	xwBufFree(&f->data);
+	free(f);
     }
 }
 
@@ -3630,7 +3498,7 @@ xpraClipDispatch(XwValue *p)
 static void
 xpraSendHello(XpraClient *c, Bool listApps)
 {
-    char host[256], disp[32];
+    char host[256], disp[32], server[160];
     time_t now = time(NULL);
     int maxw = rfbScreen.width > 8192 ? rfbScreen.width : 8192;
     int maxh = rfbScreen.height > 8192 ? rfbScreen.height : 8192;
@@ -3638,14 +3506,21 @@ xpraSendHello(XpraClient *c, Bool listApps)
 
     xpraHostName(host, sizeof(host));
     sprintf(disp, ":%.20s", display);
+    /* the X server's own build, which -version says */
+    snprintf(server, sizeof(server), "%s (build %s)", xpraCore->serverRelease,
+	     xpraCore->serverBuild);
 
     xpraBegin("hello");
     xwDictOpen(b);
     xwKeyStr(b, "version", XPRA_VERSION);
-    xwKeyStr(b, "tightvnc", XVNCRELEASE " (build " XVNCBUILD ")");
+    xwKeyStr(b, "tightvnc", server);
     /* applications can be chosen; the ids are this process's */
     xwKeyInt(b, "tightvnc.apps", XPRA_APPS_VERSION);
-    xwKeyStr(b, "tightvnc.instance", xpraInstance);
+    xwKeyStr(b, "tightvnc.instance", xpraCore->instance);
+    /* this relay: its build, which load of it, the file it came from */
+    xwKeyStr(b, "tightvnc.relay", XVNCRELEASE " (build " XVNCBUILD ")");
+    xwKeyInt(b, "tightvnc.relay.load", (long long)xpraImage.load);
+    xwKeyStr(b, "tightvnc.relay.file", xpraImage.fileId);
     if (listApps) {
 	Bool attached = xpraUI && !xpraUI->dead && !xpraUI->closing;
 
@@ -3675,9 +3550,9 @@ xpraSendHello(XpraClient *c, Bool listApps)
     xwKeyStr(b, "session_name", desktopName);
     xwKeyStr(b, "hostname", host);
     xwKeyStr(b, "display", disp);
-    xwKeyInt(b, "start_time", (long long)xpraStartTime);
+    xwKeyInt(b, "start_time", (long long)xpraCore->startTime);
     xwKeyInt(b, "current_time", (long long)now);
-    xwKeyInt(b, "elapsed_time", (long long)(now - xpraStartTime));
+    xwKeyInt(b, "elapsed_time", (long long)(now - xpraCore->startTime));
     xwKeyBool(b, "windows", 1);
     xwKeyBool(b, "keyboard", 1);
     xwKeyBool(b, "cursors", 1);
@@ -4060,9 +3935,16 @@ xpraNewClient(int listener, Bool tcp)
 		  tcp ? &addrlen : NULL);
     if (sock < 0)
 	return;
-    if (sock >= FD_SETSIZE || fcntl(sock, F_SETFL, O_NONBLOCK) < 0 ||
+    /*
+     * The core takes the fd first: it watches it from now on, or refuses
+     * it (one at or above MAXSOCKS, which the main select never watches)
+     * and has closed it.  Nothing is linked until nothing can fail.
+     */
+    if (xpraCore->addFd(sock) < 0)
+	return;
+    if (fcntl(sock, F_SETFL, O_NONBLOCK) < 0 ||
 	!(c = (XpraClient *)calloc(1, sizeof(XpraClient)))) {
-	close(sock);
+	xpraCore->closeFd(sock);
 	return;
     }
     if (tcp) {
@@ -4078,7 +3960,6 @@ xpraNewClient(int listener, Bool tcp)
     c->lastAck = GetTimeInMillis();
     c->next = xpraClients;
     xpraClients = c;
-    AddEnabledDevice(sock);
     FD_SET(sock, &xpraFds);
     if (sock > xpraMaxFd)
 	xpraMaxFd = sock;
@@ -4098,28 +3979,19 @@ xpraDrop(XpraClient *c, const char *why)
     c->dead = TRUE;
     if (why && (c->ui || !c->hello))
 	rfbLog("xpra: %s: %s\n", c->name, why);
-    RemoveEnabledDevice(c->sock);
     FD_CLR(c->sock, &xpraFds);
-    close(c->sock);
+    xpraCore->closeFd(c->sock);
     c->sock = -1;
 }
 
 /*
- * The UI client has been dropped: what it had goes - its windows, its
- * selections, what it chose, the keys and buttons it held down.  Only
- * where nothing holds a window record: from xpraCloseClient, at the end of
- * the timer's round, before a new client takes over, and before xpraReap
- * frees the client (so xpraUI never points at one that was freed).
+ * What the UI client had goes - its windows, its selections, what it
+ * chose, the keys and buttons it held down - once xpraUI no longer points
+ * at it.
  */
 static void
-xpraDetach(void)
+xpraRelease(void)
 {
-    XpraClient *c = xpraUI;
-
-    if (!c || !c->dead)
-	return;
-    rfbLog("xpra: %s detached\n", c->name);
-    xpraUI = NULL;
     xpraClipRelease();
     xpraForgetAll();
     /* what it chose was its own */
@@ -4133,6 +4005,24 @@ xpraDetach(void)
 	GetSpritePosition(&x, &y);
 	PtrAddEvent(0, x, y, NULL);
     }
+}
+
+/*
+ * The UI client has been dropped: what it had goes (xpraRelease).  Only
+ * where nothing holds a window record: from xpraCloseClient, at the end of
+ * the timer's round, before a new client takes over, and before xpraReap
+ * frees the client (so xpraUI never points at one that was freed).
+ */
+static void
+xpraDetach(void)
+{
+    XpraClient *c = xpraUI;
+
+    if (!c || !c->dead)
+	return;
+    rfbLog("xpra: %s detached\n", c->name);
+    xpraUI = NULL;
+    xpraRelease();
 }
 
 /* why == NULL: closed by us, as intended */
@@ -4164,15 +4054,17 @@ xpraReap(void)
     }
 }
 
-void
-xpraCheckFds(void)
+
+/* called (through the core) from ProcessInputEvents */
+static void
+xpraModCheckFds(void)
 {
     XpraClient *c, *next;
     struct timeval tv;
     fd_set fds;
     int n;
 
-    if (!xpraEnabled || xpraMaxFd < 0 || xpraBusy)
+    if (xpraMaxFd < 0 || xpraBusy)
 	return;
     memcpy((char *)&fds, (char *)&xpraFds, sizeof(fd_set));
     tv.tv_sec = 0;
@@ -4181,10 +4073,10 @@ xpraCheckFds(void)
     if (n <= 0)
 	return;
     xpraBusy = TRUE;
-    if (xpraUnixSock >= 0 && FD_ISSET(xpraUnixSock, &fds))
-	xpraNewClient(xpraUnixSock, FALSE);
-    if (xpraTcpSock >= 0 && FD_ISSET(xpraTcpSock, &fds))
-	xpraNewClient(xpraTcpSock, TRUE);
+    if (xpraCore->unixListener >= 0 && FD_ISSET(xpraCore->unixListener, &fds))
+	xpraNewClient(xpraCore->unixListener, FALSE);
+    if (xpraCore->tcpListener >= 0 && FD_ISSET(xpraCore->tcpListener, &fds))
+	xpraNewClient(xpraCore->tcpListener, TRUE);
     for (c = xpraClients; c; c = next) {
 	next = c->next;
 	if (!c->dead && c->sock >= 0 && FD_ISSET(c->sock, &fds))
@@ -4196,212 +4088,19 @@ xpraCheckFds(void)
 
 
 /****************************************************************************/
-/* starting and stopping */
-
-static void
-xpraListen(int sock, const char *what)
-{
-    if (fcntl(sock, F_SETFL, O_NONBLOCK) < 0 || listen(sock, 8) < 0) {
-	rfbLogPerror("xpra: listen");
-	FatalError("Xvnc: cannot set up the Xpra socket\n");
-    }
-    AddEnabledDevice(sock);
-    FD_SET(sock, &xpraFds);
-    if (sock > xpraMaxFd)
-	xpraMaxFd = sock;
-    rfbLog("Listening for Xpra connections on %s\n", what);
-}
-
 /*
- * The socket "xpra attach :display" looks for: ~/.xpra/host-display.
- * When there cannot be one, the log says why.
+ * The module: what the core calls (xpra_mod.h).  It is prepared once
+ * loaded, then attached; a server reset comes through generation, and the
+ * screen through screenInit.  Detach is for an image that is to be
+ * replaced; at exit the core calls nothing here.
  */
-static Bool
-xpraDefaultSocketPath(char *path, size_t size)
-{
-    const char *home = getenv("HOME");
-    char host[256], dir[512];
-    struct passwd *pw;
-
-    if (!home || !home[0]) {
-	pw = getpwuid(getuid());
-	home = pw ? pw->pw_dir : NULL;
-    }
-    host[0] = '\0';
-    gethostname(host, sizeof(host) - 1);
-    host[sizeof(host) - 1] = '\0';
-    if (!home || !host[0]) {
-	rfbLog("xpra: no %s to name a socket in ~/.xpra by\n",
-	       home ? "host name" : "home directory");
-	return FALSE;
-    }
-    /* a unix socket's path has to fit in sockaddr_un: 107 bytes on Linux */
-    if (strlen(home) + strlen("/.xpra/") + strlen(host) + 1 +
-	strlen(display) + 1 > size || strlen(home) + 8 > sizeof(dir)) {
-	rfbLog("xpra: %s/.xpra/%s-%s is longer than a socket's path may be "
-	       "(%d bytes)\n", home, host, display, (int)size - 1);
-	return FALSE;
-    }
-    sprintf(dir, "%s/.xpra", home);
-    if (mkdir(dir, 0700) < 0 && errno != EEXIST) {
-	rfbLog("xpra: cannot make %s: %s\n", dir, strerror(errno));
-	return FALSE;
-    }
-    snprintf(path, size, "%s/%s-%s", dir, host, display);
-    return TRUE;
-}
-
-static void
-xpraInitSockets(void)
-{
-    FD_ZERO(&xpraFds);
-
-    if (xpraUnixWanted) {
-	struct sockaddr_un addr;
-	mode_t mask;
-	int probe;
-
-	if (xpraSocketArg) {
-	    if (strlen(xpraSocketArg) >= sizeof(xpraSocketPath)) {
-		rfbLog("xpra: socket path too long\n");
-		FatalError("Xvnc: cannot set up the Xpra socket\n");
-	    }
-	    strcpy(xpraSocketPath, xpraSocketArg);
-	} else if (!xpraDefaultSocketPath(xpraSocketPath,
-					  sizeof(xpraSocketPath))) {
-	    rfbLog("xpra: give the socket a place with -xprasocket\n");
-	    FatalError("Xvnc: cannot set up the Xpra socket\n");
-	}
-	memset(&addr, 0, sizeof(addr));
-	addr.sun_family = AF_UNIX;
-	strcpy(addr.sun_path, xpraSocketPath);
-
-	/* a socket nobody answers is left over from a dead server */
-	probe = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (probe >= 0) {
-	    if (connect(probe, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-		rfbLog("xpra: %s is in use by another server\n",
-		       xpraSocketPath);
-		FatalError("Xvnc: cannot set up the Xpra socket\n");
-	    }
-	    close(probe);
-	}
-	unlink(xpraSocketPath);
-
-	xpraUnixSock = socket(AF_UNIX, SOCK_STREAM, 0);
-	mask = umask(0077);		/* ours alone */
-	if (xpraUnixSock < 0 || xpraUnixSock >= FD_SETSIZE ||
-	    bind(xpraUnixSock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-	    rfbLogPerror("xpra: unix socket");
-	    xpraSocketPath[0] = '\0';
-	    FatalError("Xvnc: cannot set up the Xpra socket\n");
-	}
-	umask(mask);
-	xpraListen(xpraUnixSock, xpraSocketPath);
-    }
-
-    if (xpraPort) {
-	struct sockaddr_in addr;
-	const int one = 1;
-	char what[64];
-
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons((unsigned short)xpraPort);
-	/* nobody is asked for a password: this machine only */
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	xpraTcpSock = socket(AF_INET, SOCK_STREAM, 0);
-	if (xpraTcpSock >= 0)
-	    setsockopt(xpraTcpSock, SOL_SOCKET, SO_REUSEADDR, (char *)&one,
-		       sizeof(one));
-	if (xpraTcpSock < 0 || xpraTcpSock >= FD_SETSIZE ||
-	    bind(xpraTcpSock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-	    rfbLogPerror("xpra: TCP port");
-	    FatalError("Xvnc: cannot set up the Xpra socket\n");
-	}
-	sprintf(what, "TCP port %d (loopback only)", xpraPort);
-	xpraListen(xpraTcpSock, what);
-    }
-}
 
 #define XPRA_ATOM(name) MakeAtom(name, strlen(name), TRUE)
 
-/*
- * Who this process is, for a client that comes back: application ids
- * mean the same only to the same process.  Random, made once.
- */
+/* the atoms of the windows' properties: MakeAtom gives the same by name */
 static void
-xpraMakeInstance(void)
+xpraAtoms(void)
 {
-    unsigned char r[8];
-    int fd = open("/dev/urandom", O_RDONLY), i;
-    ssize_t got = fd >= 0 ? read(fd, r, sizeof(r)) : -1;
-
-    if (fd >= 0)
-	close(fd);
-    if (got != (ssize_t)sizeof(r)) {
-	struct timeval tv;
-	unsigned long h;
-
-	gettimeofday(&tv, NULL);
-	h = xpraHash(2166136261UL, &tv, sizeof(tv));
-	h = xpraHash(h, &xpraStartTime, sizeof(xpraStartTime));
-	for (i = 0; i < (int)sizeof(r); i++) {
-	    h = xpraHash(h, &i, sizeof(i)) ^ (unsigned long)getpid();
-	    r[i] = (unsigned char)(h >> 13);
-	}
-    }
-    for (i = 0; i < (int)sizeof(r); i++)
-	sprintf(xpraInstance + 2 * i, "%02x", r[i]);
-}
-
-void
-xpraInit(void)
-{
-    if (!xpraEnabled)
-	return;
-
-    if (!xpraSocketsDone) {
-	const char *test = getenv("TIGHTVNC_TEST_XPRA_BACKLOG");
-	long limit = test ? atol(test) : 0;
-
-	xpraSocketsDone = TRUE;
-	/*
-	 * For the test suite only (tests/run-tests, "backlog"): a lower
-	 * limit on a client's unsent output, so that a test can make one
-	 * fall behind without sending it 192 MB.  It can only be lowered.
-	 */
-	if (limit > 0 && (unsigned long)limit < XPRA_MAX_BACKLOG) {
-	    xpraMaxBacklog = (size_t)limit;
-	    rfbLog("xpra: TIGHTVNC_TEST_XPRA_BACKLOG: a client is dropped "
-		   "beyond %ld bytes of unsent output\n", limit);
-	}
-	xpraStartTime = time(NULL);
-	/* application ids are counted from here for the life of the process */
-	xpraMakeInstance();
-	xwBufInit(&xpraPkt);
-	xwBufInit(&xpraPix);
-	xwBufInit(&xpraZ);
-	xwBufInit(&xpraPlain);
-	xpraArena = xwArenaNew();
-	if (!xpraArena)
-	    FatalError("xpraInit: out of memory\n");
-	xpraInitSockets();
-    }
-
-    /*
-     * This is also where a server reset comes through.  Then the windows
-     * are gone, so are the atoms and the timers, and the screen's regions
-     * have been freed with it.
-     */
-    xpraForgetAll();
-    xpraBusy = FALSE;
-    xpraTimer = NULL;
-    xpraTimerSet = FALSE;
-    xpraButtonMask = 0;
-    xpraFocusWid = 0;
-    xpraDamageValid = FALSE;
-
     atomWM_STATE = XPRA_ATOM("WM_STATE");
     atomWM_PROTOCOLS = XPRA_ATOM("WM_PROTOCOLS");
     atomWM_DELETE_WINDOW = XPRA_ATOM("WM_DELETE_WINDOW");
@@ -4412,41 +4111,319 @@ xpraInit(void)
     atomTYPE_NORMAL = XPRA_ATOM("_NET_WM_WINDOW_TYPE_NORMAL");
     atomTYPE_DIALOG = XPRA_ATOM("_NET_WM_WINDOW_TYPE_DIALOG");
     atomCOMPOUND_TEXT = XPRA_ATOM("COMPOUND_TEXT");
-    xpraClipInit();
-
-    /*
-     * Every connection is gone at a reset, and so are the dix's callbacks:
-     * ours is added again each time (the application ids go on counting).
-     */
-    memset(xpraApps, 0, sizeof(xpraApps));
-    if (!AddCallback(&ClientStateCallback, xpraClientState, NULL))
-	rfbLog("xpra: AddCallback failed: who runs an application is not "
-	       "known\n");
 }
 
-/* called once the screen exists, see rfbScreenInit */
-void
-xpraScreenInit(ScreenPtr pScreen)
+/*
+ * Before anything else, and before the core changes anything: what this
+ * image needs of its own.  Nothing outside it is made or changed - no fd,
+ * no window, no timer, no client, no packet - so a failure here leaves
+ * the server as it was.  Fails with why if the core's table is not the one
+ * this module was built for.
+ */
+static int
+xpraModPrepare(XpraCore *core, const XpraImage *image, char *why,
+	       size_t whyLen)
 {
-    if (!xpraEnabled)
-	return;
+    if (!core || core->magic != XPRA_CORE_MAGIC || core->abi != XPRA_MOD_ABI ||
+	core->size != sizeof(XpraCore) || core->appSize != sizeof(XpraApp) ||
+	core->connSize != sizeof(XpraConn) ||
+	core->imageSize != sizeof(XpraImage) || core->nApps != MAXCLIENTS) {
+	snprintf(why, whyLen, "the core's table does not match this relay");
+	return -1;
+    }
+    xpraCore = core;
+    xpraApps = core->apps;
+    xpraImage = *image;
+    xwBufInit(&xpraPkt);
+    xwBufInit(&xpraPix);
+    xwBufInit(&xpraZ);
+    xwBufInit(&xpraPlain);
+    xpraArena = xwArenaNew();
+    if (!xpraArena) {
+	snprintf(why, whyLen, "out of memory");
+	return -1;
+    }
+    xpraAtoms();
+    xpraClipInit();
+    memset(xpraUi, 0, sizeof(xpraUi));
+    return 0;
+}
+
+/*
+ * The core hands this image the connections the image before it gave up,
+ * or none (at start-up): the listening sockets are watched, connections
+ * still before their hello go on here.  It may not fail: a connection it
+ * has no memory for is closed, and the rest go on.
+ */
+static void
+xpraModAttach(XpraHandover *h)
+{
+    WindowPtr pWin;
+    int i;
+
+    FD_ZERO(&xpraFds);
+    xpraMaxFd = -1;
+    if (xpraCore->unixListener >= 0) {
+	FD_SET(xpraCore->unixListener, &xpraFds);
+	if (xpraCore->unixListener > xpraMaxFd)
+	    xpraMaxFd = xpraCore->unixListener;
+    }
+    if (xpraCore->tcpListener >= 0) {
+	FD_SET(xpraCore->tcpListener, &xpraFds);
+	if (xpraCore->tcpListener > xpraMaxFd)
+	    xpraMaxFd = xpraCore->tcpListener;
+    }
+
+    for (i = 0; i < h->n; i++) {
+	XpraConn *e = &h->conn[i];
+	XpraClient *c;
+
+	if (e->kind != XPRA_CONN_ADOPT)
+	    continue;
+	c = (XpraClient *)calloc(1, sizeof(XpraClient));
+	if (!c) {
+	    xpraCore->closeFd(e->fd);
+	    free(e->in);
+	    free(e->out);
+	    rfbLog("xpra: %s: closed at the reload (out of memory)\n", e->name);
+	    continue;
+	}
+	c->sock = e->fd;
+	snprintf(c->name, sizeof(c->name), "%s", e->name);
+	c->in.data = e->in;
+	c->in.len = e->inLen;
+	c->in.cap = e->inCap;
+	c->in.failed = 0;
+	c->out.data = e->out;
+	c->out.len = e->outLen;
+	c->out.cap = e->outCap;
+	c->out.failed = 0;
+	c->outPos = e->outPos;
+	c->lastAck = GetTimeInMillis();
+	c->next = xpraClients;
+	xpraClients = c;
+	FD_SET(c->sock, &xpraFds);
+	if (c->sock > xpraMaxFd)
+	    xpraMaxFd = c->sock;
+	/*
+	 * Before its hello, what it sent is less than a whole packet: the
+	 * rest wakes the select when it comes.  What it was to be sent
+	 * goes out from the timer.
+	 */
+	if (c->outPos < c->out.len)
+	    xpraSchedule(XPRA_DEFER_MS);
+    }
+
+    /* at start-up the screen comes later: xpraModScreenInit */
+    if (screenInfo.numScreens > 0) {
+	REGION_INIT(screenInfo.screens[0], &xpraDamage, NullBox, 0);
+	xpraDamageValid = TRUE;
+    }
+
+    /* the clipboard window of the image before, if it is still ours */
+    if (xpraSelWinId) {
+	pWin = (WindowPtr)LookupIDByType(xpraSelWinId, RT_WINDOW);
+	if (!pWin || pWin->drawable.class != InputOnly ||
+	    pWin->parent != WindowTable[0] || CLIENT_ID(xpraSelWinId) != 0)
+	    xpraCore->selWin = 0;
+    }
+
+    xpraUI = NULL;
+    xpraClipOn = FALSE;
+    xpraAllChosen = TRUE;
+}
+
+/*
+ * This image is to be replaced: everything it has is let go of, and its
+ * connections handed to the core, without a packet queued - the core
+ * writes what was queued for each, tells the client attached why it goes
+ * ("server upgrade"), and gives a connection still before its hello to the
+ * next image.  Atoms, the clipboard window and the application table are
+ * left: the server's and the core's.  It allocates nothing.
+ */
+static void
+xpraModDetach(XpraHandover *h)
+{
+    XpraClient *c;
+
+    xpraBusy = TRUE;
+    /* a UI client dropped since the last round, as the timer would */
+    xpraDetach();
+    if (xpraUI) {
+	/* the one attached: nothing more is queued for it */
+	xpraUI = NULL;
+	xpraRelease();
+    } else {
+	xpraClipRelease();
+	xpraForgetAll();
+    }
+
+    for (c = xpraClients; c; c = c->next) {
+	XpraConn *e;
+	int kind;
+
+	if (c->dead)
+	    continue;
+	if (c->out.failed) {
+	    xpraDrop(c, NULL);
+	    continue;
+	}
+	if (!c->hello && !c->closing) {
+	    if (c->nChunks > 0) {
+		/* no real client sends those before its hello */
+		xpraDrop(c, NULL);
+		rfbLog("xpra: %s: closed at the reload (raw chunks before its "
+		       "hello)\n", c->name);
+		continue;
+	    }
+	    kind = XPRA_CONN_ADOPT;
+	} else if (c->closing) {
+	    kind = XPRA_CONN_DRAIN;		/* told why already, or answered */
+	} else {
+	    kind = XPRA_CONN_UPGRADE;		/* the client attached */
+	}
+	if (h->n >= h->max) {
+	    /* cannot be: every fd it has is below MAXSOCKS */
+	    xpraDrop(c, NULL);
+	    continue;
+	}
+	e = &h->conn[h->n++];
+	memset(e, 0, sizeof(*e));
+	e->fd = c->sock;
+	e->kind = kind;
+	snprintf(e->name, sizeof(e->name), "%s", c->name);
+	e->out = c->out.data;
+	e->outPos = c->outPos;
+	e->outLen = c->out.len;
+	e->outCap = c->out.cap;
+	xwBufInit(&c->out);
+	if (kind == XPRA_CONN_ADOPT) {
+	    e->in = c->in.data;
+	    e->inLen = c->in.len;
+	    e->inCap = c->in.cap;
+	    xwBufInit(&c->in);
+	} else {
+	    xwBufFree(&c->in);
+	}
+	/* freed by xpraReap with nothing closed: the fd is the core's now */
+	c->sock = -1;
+	c->dead = TRUE;
+    }
+    xpraReap();
+
+    xpraCore->timerCancel();
+    xpraTimerSet = FALSE;
+    if (xpraDamageValid) {
+	REGION_UNINIT(screenInfo.screens[0], &xpraDamage);
+	xpraDamageValid = FALSE;
+    }
+    xwBufFree(&xpraPkt);
+    xwBufFree(&xpraPix);
+    xwBufFree(&xpraZ);
+    xwBufFree(&xpraPlain);
+    xwArenaFree(xpraArena);
+    xpraArena = NULL;
+}
+
+/*
+ * A server reset: the windows are gone, so are the atoms and the timers,
+ * and the screen's region is made again by xpraModScreenInit.  The Xpra
+ * connections stay.
+ */
+static void
+xpraModGeneration(void)
+{
+    xpraForgetAll();
+    xpraBusy = FALSE;
+    xpraTimerSet = FALSE;
+    xpraButtonMask = 0;
+    xpraFocusWid = 0;
+    if (xpraDamageValid) {
+	/* the macro uses no screen here: NEED_SCREEN_REGIONS is not set */
+	REGION_UNINIT(NULL, &xpraDamage);
+	xpraDamageValid = FALSE;
+    }
+    xpraAtoms();
+    xpraClipInit();
+}
+
+/* the screen exists, see rfbScreenInit */
+static void
+xpraModScreenInit(ScreenPtr pScreen)
+{
+    if (xpraDamageValid)
+	REGION_UNINIT(pScreen, &xpraDamage);
     REGION_INIT(pScreen, &xpraDamage, NullBox, 0);
     xpraDamageValid = TRUE;
     if (xpraUI)
 	xpraSchedule(XPRA_DEFER_MS);
 }
 
-void
-xpraShutdown(void)
+/*
+ * The four requests, from the core's trampolines.  The hook runs with
+ * xpraBusy set, the dix's handler included: what it calls (UpdateCurrentTime
+ * calls ProcessInputEvents) then handles no packet inside the request.
+ */
+static int
+xpraModRequest(int (*hook)(ClientPtr), ClientPtr client)
 {
-    XpraClient *c;
+    Bool busy = xpraBusy;
+    int rc;
 
-    if (!xpraEnabled)
-	return;
-    for (c = xpraClients; c; c = c->next) {
-	if (c->sock >= 0)
-	    close(c->sock);
+    xpraBusy = TRUE;
+    rc = (*hook)(client);
+    xpraBusy = busy;
+    return rc;
+}
+
+static int
+xpraModRequest0(ClientPtr client)
+{
+    return xpraModRequest(xpraSetSelectionOwner, client);
+}
+
+static int
+xpraModRequest1(ClientPtr client)
+{
+    return xpraModRequest(xpraConvertSelection, client);
+}
+
+static int
+xpraModRequest2(ClientPtr client)
+{
+    return xpraModRequest(xpraSendEvent, client);
+}
+
+static int
+xpraModRequest3(ClientPtr client)
+{
+    return xpraModRequest(xpraChangeProperty, client);
+}
+
+/* what the core checks, then calls (xpra_mod.h) */
+static const XpraModule xpraModule = {
+    XPRA_MOD_MAGIC, XPRA_MOD_ABI, sizeof(XpraModule), sizeof(XpraCore),
+    sizeof(XpraApp), sizeof(XpraConn), sizeof(XpraImage),
+    XPRA_ABI_COUNT, xpraModAbiPrint, XPRA_HEADER_DIGEST,
+    XVNCRELEASE, XVNCBUILD,
+    xpraModPrepare, xpraModAttach, xpraModDetach, xpraModGeneration,
+    xpraModScreenInit, xpraModCheckFds, xpraModAddDamage, xpraModTimer,
+    { xpraModRequest0, xpraModRequest1, xpraModRequest2, xpraModRequest3 }
+};
+
+/*
+ * The one name this module exports.  The layout table is computed here,
+ * from the headers this module was built with: a module that took the
+ * core's would defeat the core's check.
+ */
+__attribute__((visibility("default"))) const XpraModule *
+xpraRelayEntry(void)
+{
+    static Bool filled = FALSE;
+
+    if (!filled) {
+	xpraAbiFill(xpraModAbiPrint);
+	filled = TRUE;
     }
-    if (xpraSocketPath[0] && xpraUnixSock >= 0)
-	unlink(xpraSocketPath);
+    return &xpraModule;
 }

@@ -1,6 +1,8 @@
 /*
- * xpra.h - sharing this server's windows, one by one, with Xpra clients.
- * See xpra.c.
+ * xpra.h - sharing this server's windows, one by one, with Xpra clients:
+ * what the rest of the server calls.  Defined by the relay's core
+ * (xpra_core.c), which passes the calls on to the relay module it has
+ * loaded (xpra.c, xpra_mod.h).
  */
 
 /*

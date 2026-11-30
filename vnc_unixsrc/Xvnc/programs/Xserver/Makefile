@@ -4,8 +4,11 @@ SUBDIRS = dix os mi Xext mfb cfb cfb16 cfb24 cfb32 hw/vnc
 
 all: Xvnc
 
+# Exported, every name of the server is there for the Xpra relay that Xvnc
+# loads (hw/vnc/xpra-relay.so), and relay.ldflags (a response file of
+# --require-defined) pulls in each one it needs that nothing else does.
 Xvnc: $(SUBDIRS)
-	$(CC) $(LDFLAGS) -o $@ $(LIBS)
+	$(CC) $(LDFLAGS) -Wl,--export-dynamic @hw/vnc/relay.ldflags -o $@ $(LIBS)
 
 cfb16 cfb24 cfb32: cfb
 
