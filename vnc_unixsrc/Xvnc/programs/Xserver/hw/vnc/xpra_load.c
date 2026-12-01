@@ -63,6 +63,9 @@
 #ifndef MFD_EXEC
 #define MFD_EXEC	0x0010U
 #endif
+#ifndef PT_GNU_PROPERTY
+#define PT_GNU_PROPERTY	0x6474e553
+#endif
 
 #define XL_MIN_SIZE	4096UL
 #define XL_MAX_SIZE	(64UL * 1024 * 1024)
@@ -480,10 +483,52 @@ failed:
  * can run: an AddressSanitizer build's libasan, loaded into a server built
  * without it, ends the process from its initialiser.  So the copy's program
  * headers and dynamic section are read first: no interpreter, no library
- * this process has not loaded already, no flag that would keep the image
- * from being unloaded.  Every offset, count and size is checked against
- * the file's size.
+ * this process has not loaded already, no filter entry (DT_AUXILIARY and
+ * DT_FILTER name libraries that dlopen loads and initialises as well), no
+ * flag that would keep the image from being unloaded.  Every offset, count
+ * and size is checked against the file's size.  And what glibc reads at an
+ * address of the mapped image is read here from the part of the file that
+ * is mapped there: a file whose headers would show these checks other
+ * bytes than glibc reads, or none, is refused.
  */
+
+/*
+ * Where in the file the n bytes (n > 0) at address a of the image are
+ * mapped from: 0, with *off, if one PT_LOAD maps them all from the file;
+ * -1 if none does (they lie outside the image, or in the zeroes that
+ * follow a segment's bytes).
+ */
+static int
+xlFileOffset(const ElfW(Phdr) *ph, size_t nph, unsigned long long a,
+	     unsigned long long n, unsigned long long *off)
+{
+    size_t i;
+
+    for (i = 0; i < nph; i++) {
+	if (ph[i].p_type == PT_LOAD && a >= ph[i].p_vaddr &&
+	    a - ph[i].p_vaddr < ph[i].p_filesz &&
+	    n <= ph[i].p_filesz - (a - ph[i].p_vaddr)) {
+	    *off = ph[i].p_offset + (a - ph[i].p_vaddr);
+	    return 0;
+	}
+    }
+    return -1;
+}
+
+/*
+ * For dl_iterate_phdr: 1 if the object's file is called data, the last
+ * part of its path (the executable's is empty here)
+ */
+static int
+xlLoadedOne(struct dl_phdr_info *info, size_t size, void *data)
+{
+    const char *name = (const char *)data, *last;
+
+    if (!info->dlpi_name || !info->dlpi_name[0])
+	return 0;
+    last = strrchr(info->dlpi_name, '/');
+    return strcmp(last ? last + 1 : info->dlpi_name, name) == 0;
+}
 
 int
 xlCheckDynamic(const XlCopy *c, char *why, size_t n)
@@ -491,12 +536,14 @@ xlCheckDynamic(const XlCopy *c, char *why, size_t n)
     ElfW(Ehdr) eh;
     ElfW(Phdr) *ph = NULL;
     ElfW(Dyn) *dyn = NULL;
-    const ElfW(Phdr) *pd = NULL, *pl = NULL;
+    const ElfW(Phdr) *pd = NULL, *prev = NULL;
     char *str = NULL;
     unsigned long long size = c->size, strtab = 0, strsz = 0, flags1 = 0;
-    unsigned long long off;
+    unsigned long long off, page;
+    long pagesize = sysconf(_SC_PAGESIZE);
     size_t i, nph, ndyn;
-    int ndynamic = 0, haveStrtab = 0, haveStrsz = 0, preinit = 0, rc = -1;
+    int ndynamic = 0, haveStrtab = 0, haveStrsz = 0, preinit = 0, filter = 0;
+    int rc = -1;
 
     if (!xlElfHeader(c->fd, &eh) || eh.e_phentsize != sizeof(ElfW(Phdr)) ||
 	eh.e_phnum == 0 || eh.e_phnum == PN_XNUM)
@@ -520,15 +567,62 @@ xlCheckDynamic(const XlCopy *c, char *why, size_t n)
 	}
     }
 
+    /*
+     * The segments glibc maps.  Each one's bytes are in the file: a page
+     * of the sealed copy that starts past its end raises SIGBUS when
+     * touched, and glibc touches the last page of each segment, to clear
+     * what follows its bytes.  They ascend, each in pages of its own: a
+     * segment mapped later replaces the pages it shares with one before
+     * it, and with them any bytes read here from that one.
+     */
+    page = pagesize > 0 ? (unsigned long long)pagesize : 4096;
+    for (i = 0; i < nph; i++) {
+	const ElfW(Phdr) *p = &ph[i];
+	unsigned long long first = p->p_vaddr & ~(page - 1);
+
+	if (p->p_type != PT_LOAD)
+	    continue;
+	if (p->p_filesz > p->p_memsz || p->p_offset > size ||
+	    p->p_filesz > size - p->p_offset)
+	    goto malformed;
+	if (prev && (first < prev->p_vaddr ||
+		     first - prev->p_vaddr < prev->p_memsz))
+	    goto malformed;
+	prev = p;
+    }
+
+    /*
+     * The dynamic array, which glibc reads at its address: read here from
+     * where that address is mapped from, which p_offset must agree with.
+     */
     for (i = 0; i < nph; i++) {
 	if (ph[i].p_type == PT_DYNAMIC) {
 	    ndynamic++;
 	    pd = &ph[i];
 	}
     }
-    if (ndynamic != 1 || pd->p_offset > size ||
-	pd->p_filesz > size - pd->p_offset || pd->p_filesz < sizeof(ElfW(Dyn)))
+    if (ndynamic != 1 || pd->p_filesz < sizeof(ElfW(Dyn)) ||
+	xlFileOffset(ph, nph, pd->p_vaddr, pd->p_filesz, &off) < 0 ||
+	off != pd->p_offset)
 	goto malformed;
+
+    /*
+     * What else glibc reads at an address while it loads the file: the
+     * program header table, where PT_PHDR says it is mapped (which must be
+     * the table at e_phoff), and on x86 the notes, for the code's
+     * properties
+     */
+    for (i = 0; i < nph; i++) {
+	if (ph[i].p_type == PT_PHDR &&
+	    (xlFileOffset(ph, nph, ph[i].p_vaddr, nph * sizeof(ElfW(Phdr)),
+			  &off) < 0 || off != eh.e_phoff))
+	    goto malformed;
+	if ((ph[i].p_type == PT_NOTE || ph[i].p_type == PT_GNU_PROPERTY) &&
+	    ph[i].p_memsz > 0 &&
+	    xlFileOffset(ph, nph, ph[i].p_vaddr, ph[i].p_memsz, &off) < 0)
+	    goto malformed;
+    }
+
     ndyn = pd->p_filesz / sizeof(ElfW(Dyn));
     dyn = (ElfW(Dyn) *)malloc(ndyn * sizeof(ElfW(Dyn)));
     if (!dyn) {
@@ -555,25 +649,23 @@ xlCheckDynamic(const XlCopy *c, char *why, size_t n)
 	case DT_PREINIT_ARRAYSZ:
 	    preinit = 1;
 	    break;
+	case DT_AUXILIARY:
+	case DT_FILTER:
+	    filter = 1;
+	    break;
 	}
     }
     if (i == ndyn || !haveStrtab || !haveStrsz || strsz == 0)
 	goto malformed;
     ndyn = i;			/* the entries before DT_NULL */
-
-    /* the string table: in the file, where the PT_LOAD holding it puts it */
-    for (i = 0; i < nph; i++) {
-	if (ph[i].p_type == PT_LOAD && strtab >= ph[i].p_vaddr &&
-	    strtab - ph[i].p_vaddr < ph[i].p_filesz &&
-	    strsz <= ph[i].p_filesz - (strtab - ph[i].p_vaddr)) {
-	    pl = &ph[i];
-	    break;
-	}
+    if (filter) {
+	xlFail(why, n, "%s has filter entries a relay may not have (AUXILIARY "
+	       "or FILTER)", c->real);
+	goto done;
     }
-    if (!pl || pl->p_offset > size)
-	goto malformed;
-    off = pl->p_offset + (strtab - pl->p_vaddr);
-    if (off > size || strsz > size - off)
+
+    /* the string table, which glibc too reads at its address */
+    if (xlFileOffset(ph, nph, strtab, strsz, &off) < 0)
 	goto malformed;
     str = (char *)malloc((size_t)strsz);
     if (!str) {
@@ -584,11 +676,19 @@ xlCheckDynamic(const XlCopy *c, char *why, size_t n)
 	goto malformed;
 
     /*
-     * Each library must be one this process has loaded already:
-     * RTLD_NOLOAD never maps one that is not, so nothing runs.
+     * Each library must be one this process has loaded already, found by
+     * its name without a file being opened.  RTLD_NOLOAD never maps a
+     * library that is not loaded, so nothing runs; but for a name that no
+     * loaded object goes by, dlopen looks for the file (the name as a path
+     * if it has a '/', else on the library path) and opens what it finds,
+     * to compare its device and inode, and opening a FIFO waits for a
+     * writer, with the server waiting in it.  So a name with a '/' is
+     * refused, and dlopen is asked only for a name that is the last part
+     * of a loaded object's path, which it then matches by name.
      */
     for (i = 0; i < ndyn; i++) {
 	unsigned long long k;
+	const char *lib;
 	void *h;
 
 	if (dyn[i].d_tag != DT_NEEDED)
@@ -596,11 +696,18 @@ xlCheckDynamic(const XlCopy *c, char *why, size_t n)
 	k = dyn[i].d_un.d_val;
 	if (k >= strsz || !memchr(str + k, '\0', (size_t)(strsz - k)))
 	    goto malformed;
-	h = dlopen(str + k, RTLD_NOW | RTLD_NOLOAD);
+	lib = str + k;
+	if (strchr(lib, '/')) {
+	    xlFail(why, n, "%s needs %s by path: a relay names its libraries "
+		   "by soname", c->real, lib);
+	    goto done;
+	}
+	h = dl_iterate_phdr(xlLoadedOne, (void *)lib) ?
+	    dlopen(lib, RTLD_NOW | RTLD_NOLOAD) : NULL;
 	if (!h) {
 	    dlerror();
 	    xlFail(why, n, "%s needs %s, which this X server does not use",
-		   c->real, str + k);
+		   c->real, lib);
 	    goto done;
 	}
 	dlclose(h);			/* RTLD_NOLOAD took a reference */

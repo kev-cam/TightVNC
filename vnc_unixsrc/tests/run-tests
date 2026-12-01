@@ -328,6 +328,232 @@ def relay_stub(ctx, mode, cflags=()):
     return out
 
 
+def cc_shared(ctx, name, *args):
+    """cc -shared -fPIC ARGS, made as NAME in the test's directory, of mode 0644.  Skip without cc."""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        raise Skip("no C compiler")
+    out = os.path.join(ctx.dir, name)
+    r = subprocess.run([cc, "-shared", "-fPIC", "-o", out] + list(args), capture_output=True, text=True)
+    expect(r.returncode == 0, "cc -shared %s: %s" % (" ".join(args), r.stderr[-600:]))
+    os.chmod(out, 0o644)
+    return out
+
+
+def stub_needing(ctx, name, lib):
+    """Stub mode 0 that needs the shared library lib: relay_stub.c with a function that calls lib's tvLib()
+    (see tv_lib), linked with lib as given."""
+    caller = os.path.join(ctx.dir, "tvcaller.c")
+    with open(caller, "w") as f:
+        f.write("extern int tvLib(void);\nint tvLibCaller(void) { return tvLib(); }\n")
+    return cc_shared(ctx, name, "-I" + WIRE_SRC, "-DMODE=0", os.path.join(HERE, "relay_stub.c"), caller, lib)
+
+
+def tv_lib(ctx, name, *args):
+    """A shared library that defines tvLib(), made as NAME in the test's directory with these cc arguments."""
+    src = os.path.join(ctx.dir, "tvlib.c")
+    with open(src, "w") as f:
+        f.write("int tvLib(void) { return 1; }\n")
+    return cc_shared(ctx, name, *(list(args) + [src]))
+
+
+# program headers and dynamic entries (elf.h), for the files bad_relays makes
+PT_LOAD, PT_DYNAMIC, PT_NOTE, PT_PHDR, PT_GNU_EH_FRAME = 1, 2, 4, 6, 0x6474e550
+DT_NULL, DT_FLAGS_1 = 0, 0x6ffffffb
+PHDR_FIELDS = {"type": (0, "<I"), "offset": (8, "<Q"), "vaddr": (16, "<Q"), "paddr": (24, "<Q"),
+               "filesz": (32, "<Q"), "memsz": (40, "<Q"), "align": (48, "<Q")}
+PHDR_SIZE = 56
+NOWHERE = 0x40000000        # an address in none of the images
+
+
+def elf_phdrs(data):
+    """The program headers of a 64-bit little-endian ELF file, in order: the fields of PHDR_FIELDS, and
+    "at", where the entry is in the file.  Skip for any other file."""
+    if data[:6] != b"\x7fELF\x02\x01":
+        raise Skip("not a 64-bit little-endian ELF file")
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    phdrs = []
+    for i in range(phnum):
+        p = {"at": phoff + i * phentsize}
+        for field, (off, fmt) in PHDR_FIELDS.items():
+            p[field], = struct.unpack_from(fmt, data, p["at"] + off)
+        phdrs.append(p)
+    return phdrs
+
+
+def set_phdr(data, p, **fields):
+    """Fields of the program header p changed in data."""
+    for field, value in fields.items():
+        off, fmt = PHDR_FIELDS[field]
+        struct.pack_into(fmt, data, p["at"] + off, value)
+
+
+def phdr_of(phdrs, kind):
+    """The first program header of this type; Skip if there is none."""
+    p = next((p for p in phdrs if p["type"] == kind), None)
+    if p is None:
+        raise Skip("no program header of type %#x" % kind)
+    return p
+
+
+def elf_patched(src, dst, patch):
+    """A copy of src at dst, of mode 0644, after patch(data, phdrs) has changed its bytes.  Skip if src is
+    not a 64-bit little-endian ELF file, or patch finds nothing to change."""
+    with open(src, "rb") as f:
+        data = bytearray(f.read())
+    patch(data, elf_phdrs(data))
+    with open(dst, "wb") as f:
+        f.write(data)
+    os.chmod(dst, 0o644)
+    return dst
+
+
+def far_dynamic(data, phdrs):
+    """PT_DYNAMIC's address outside the image: glibc reads the dynamic array there."""
+    set_phdr(data, phdr_of(phdrs, PT_DYNAMIC), vaddr=NOWHERE, paddr=NOWHERE)
+
+
+def far_note(data, phdrs):
+    """The first PT_NOTE outside the image, aligned as glibc reads notes there for their properties (x86)."""
+    set_phdr(data, phdr_of(phdrs, PT_NOTE), vaddr=NOWHERE, paddr=NOWHERE, align=8)
+
+
+def as_table(data, phdrs, vaddr):
+    """PT_GNU_EH_FRAME made a PT_PHDR at vaddr, the size of the table: glibc reads the table there."""
+    size = len(phdrs) * PHDR_SIZE
+    set_phdr(data, phdr_of(phdrs, PT_GNU_EH_FRAME), type=PT_PHDR, vaddr=vaddr, paddr=vaddr, filesz=size, memsz=size)
+
+
+def far_table(data, phdrs):
+    as_table(data, phdrs, NOWHERE)
+
+
+def other_table(data, phdrs):
+    """A PT_PHDR in the image, but where its first PT_LOAD maps a program header after the table's start."""
+    as_table(data, phdrs, struct.unpack_from("<Q", data, 0x20)[0] + PHDR_SIZE)
+
+
+def page_shared(data, phdrs):
+    """A PT_LOAD that ends where the next one starts, in the next one's first page: glibc maps that page for
+    the next one over this one's."""
+    loads = [p for p in phdrs if p["type"] == PT_LOAD]
+    pair = next(((a, b) for a, b in zip(loads, loads[1:]) if b["vaddr"] % 4096), None)
+    if pair is None:
+        raise Skip("no PT_LOAD starts inside a page")
+    set_phdr(data, pair[0], memsz=pair[1]["vaddr"] - pair[0]["vaddr"])
+
+
+def decoy_dynamic(data, phdrs):
+    """PT_DYNAMIC's p_offset pointed at a copy of the dynamic array, appended to the file, without
+    DT_FLAGS_1: glibc reads the array at PT_DYNAMIC's address, and so with DT_FLAGS_1."""
+    dyn = phdr_of(phdrs, PT_DYNAMIC)
+    entries, dropped = [], 0
+    for i in range(dyn["filesz"] // 16):
+        tag, value = struct.unpack_from("<qQ", data, dyn["offset"] + 16 * i)
+        if tag == DT_NULL:
+            break
+        if tag == DT_FLAGS_1:
+            dropped += 1
+        else:
+            entries.append((tag, value))
+    if not dropped:
+        raise Skip("no DT_FLAGS_1")
+    data.extend(b"\0" * (-len(data) % 16))
+    set_phdr(data, dyn, offset=len(data))
+    data.extend(b"".join(struct.pack("<qQ", t, v) for t, v in entries))
+    data.extend(b"\0" * (dyn["filesz"] - 16 * len(entries)))       # DT_NULL to the end
+
+
+def bad_relays(ctx):
+    """Files the core must refuse before dlopen, for these reasons: [(what, path, why)], why following the
+    file's real path.  Given one, dlopen would kill the server (SIGBUS, SIGSEGV, or libasan's initialiser),
+    hang it (a FIFO opened), or load what the checks did not see.  A file that needs cc, or a 64-bit
+    little-endian ELF stub, to be made is left out without."""
+    malformed = " is not a well-formed shared object"
+    cases = []
+
+    # the relay cut short, as by a copy that stopped part way: a page of its data past the end of the
+    # file raises SIGBUS in dlopen, or the data's end reads as zeroes
+    with open(built_relay(ctx), "rb") as f:
+        data = f.read()
+    try:
+        phdrs = elf_phdrs(data)
+    except Skip:
+        phdrs = []
+    loads = [p for p in phdrs if p["type"] == PT_LOAD]
+    dyn = next((p for p in phdrs if p["type"] == PT_DYNAMIC), None)
+    if loads and dyn:
+        start, end = dyn["offset"] + dyn["filesz"], max(p["offset"] + p["filesz"] for p in loads)
+        cuts = {}
+        for n, what in ((start, "at the end of its dynamic section"),
+                        ((start // 4096 + 1) * 4096, "at the page after its dynamic section"),
+                        (end - 1, "a byte short of its data")):
+            if start <= n < end:
+                cuts.setdefault(n, what)
+        for n, what in sorted(cuts.items()):
+            path = os.path.join(ctx.dir, "cut-%d.so" % n)
+            with open(path, "wb") as f:
+                f.write(data[:n])
+            os.chmod(path, 0o644)
+            cases.append(("the relay cut %s (%d bytes)" % (what, n), path, malformed))
+
+    # filter entries: dlopen loads and initialises the filtee as it does a library needed, and libasan,
+    # so loaded into a server built without it, ends the process
+    for flag in ("-Wl,--auxiliary=libasan.so.8", "-Wl,--filter=libasan.so.8"):
+        try:
+            cases.append(("a relay linked with %s" % flag, relay_stub(ctx, 0, [flag]),
+                          " has filter entries a relay may not have (AUXILIARY or FILTER)"))
+        except Skip:
+            pass
+
+    # a library needed by its path, now a FIFO: opened, it would wait for a writer, with the server
+    try:
+        lib = tv_lib(ctx, "libtvpath.so")
+        stub = stub_needing(ctx, "stub-0-path.so", lib)
+        os.unlink(lib)
+        os.mkfifo(lib, 0o644)
+        cases.append(("a relay that needs a FIFO by its path", stub,
+                      " needs %s by path: a relay names its libraries by soname" % lib))
+    except Skip:
+        pass
+
+    # headers that would have glibc read what the checks did not, or read outside the image: a fault in
+    # dlopen, or a NODELETE relay loaded, which would never go
+    try:
+        stub, nodelete = relay_stub(ctx, 0), relay_stub(ctx, 0, ["-Wl,-z,nodelete"])
+    except Skip:
+        return cases
+    for what, src, patch in (("a relay whose dynamic section is outside it", stub, far_dynamic),
+                             ("a relay with a note outside it", stub, far_note),
+                             ("a relay whose program header table is outside it", stub, far_table),
+                             ("a relay whose PT_PHDR is not its program header table", stub, other_table),
+                             ("a relay with two segments in one page", stub, page_shared),
+                             ("a NODELETE relay with a second dynamic section, without the flag", nodelete,
+                              decoy_dynamic)):
+        try:
+            cases.append((what, elf_patched(src, os.path.join(ctx.dir, patch.__name__ + ".so"), patch), malformed))
+        except Skip:
+            pass
+    return cases
+
+
+def library_path_fifo(ctx):
+    """Another file the core must refuse: a stub that needs libtvfifo.so.1, which no X server loads, a FIFO in
+    a directory for the server's LD_LIBRARY_PATH: looked for there, it would be opened, and the server would
+    wait for a writer.  (what, path, why, env for the server), or None without cc."""
+    try:
+        ld = private_dir(os.path.join(ctx.dir, "ld"))
+        lib = tv_lib(ctx, "ld/libtvfifo.so.1", "-Wl,-soname,libtvfifo.so.1")
+        stub = stub_needing(ctx, "stub-0-tvfifo.so", lib)
+    except Skip:
+        return None
+    os.unlink(lib)
+    os.mkfifo(lib, 0o644)
+    return ("a relay that needs a FIFO on the server's LD_LIBRARY_PATH", stub,
+            " needs libtvfifo.so.1, which this X server does not use", {"LD_LIBRARY_PATH": ld})
+
+
 def hold_x_fds(srv):
     """Raw connections to the server's X socket that send nothing, opened until the server closes one
     at once: it refuses an X connection whose fd is at or above MAXSOCKS (128), and its fds run out
@@ -3348,6 +3574,13 @@ def test_relay_refused_at_start(start, ctx):
         lib = next((w.strip("[]") for w in needed.split() if w.startswith("[libasan")), "libasan")
         cases.append(("an AddressSanitizer relay", asan,
                       ["%s needs %s, which this X server does not use" % (os.path.realpath(asan), lib)]))
+    cases += [(what, p, [os.path.realpath(p) + why]) for what, p, why in bad_relays(ctx)]
+    envs = {}
+    on_path = library_path_fifo(ctx)
+    if on_path:
+        what, p, why, env = on_path
+        cases.append((what, p, [os.path.realpath(p) + why]))
+        envs[what] = env
     # a server with no relay beside it: both places are named
     lone = private_dir(os.path.join(ctx.dir, "lone"), 0o700)
     shutil.copy2(ctx.xvnc, os.path.join(lone, "Xvnc"))
@@ -3364,7 +3597,8 @@ def test_relay_refused_at_start(start, ctx):
             cmd = [xvnc, ":%d" % n, "-nolisten", "tcp", "-localhost", "-rfbport", str(free_port()),
                    "-xprasocket", sock] + (["-xpramodule", module] if module else [])
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+                                   env=dict(os.environ, **envs[what]) if what in envs else None)
                 rc, err = r.returncode, r.stderr
             except subprocess.TimeoutExpired as e:
                 rc, err = None, e.stderr or ""
@@ -4045,7 +4279,8 @@ def test_reload_bad_file(start, ctx):
     m = private_dir(os.path.join(ctx.dir, "m"))
     path = relay_copy(relay, os.path.join(m, "relay.so"))
     real = os.path.realpath(path)
-    srv = start(args=["-xpramodule", path])
+    on_path = library_path_fifo(ctx)    # before the server, which is given its LD_LIBRARY_PATH
+    srv = start(args=["-xpramodule", path], env=on_path[3] if on_path else None)
     x = XConn(srv)
     try:
         c = srv.client()
@@ -4090,6 +4325,9 @@ def test_reload_bad_file(start, ctx):
                               "%s needs %s, which this X server does not use" % (real, lib)))
             except Skip:
                 pass
+        cases += [(what, lambda p=p: relay_copy(p, path), real + why) for what, p, why in bad_relays(ctx)]
+        if on_path:
+            cases.append((on_path[0], lambda: relay_copy(on_path[1], path), real + on_path[2]))
         cases += [("in a directory of mode 0777", lambda: os.chmod(m, 0o777),
                    "the directory %s can be written by others" % os.path.realpath(m)),
                   ("in a directory of mode 1777", lambda: os.chmod(m, 0o1777),
