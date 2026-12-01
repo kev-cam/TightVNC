@@ -3515,6 +3515,57 @@ def test_apps_reused(start, ctx):
         x.close()
 
 
+def test_apps_reused_chosen(start, ctx):
+    """a program that takes the client index of a chosen one that went is not chosen: nor shown, nor its copies"""
+    exe = appwin_helper(ctx)
+    srv = start()
+    alpha = XConn(srv)
+    gamma = None
+    try:
+        alpha.window("alpha", 40, 40, 300, 200)
+        srv.run(exe, "beta", "--at", "500,40")
+        wait_apps(srv, lambda apps: titled(apps, "alpha") and titled(apps, "beta"))
+        c = srv.client()
+        c.attach(clipboard={"enabled": True, "selections": ["CLIPBOARD", "PRIMARY"]}, **APPS)
+        apps = wait_apps_sent(c, lambda apps: titled(apps, "alpha") and titled(apps, "beta"))
+        expect(apps, "no list with alpha and beta: %r" % apps_sent(c))
+        a = titled(apps, "alpha")
+        c.send("select-applications", [a["id"]])
+        win = wait_window(c, "alpha")
+        expect(win, "alpha's window was not sent")
+        axid = win.metadata["xid"]
+
+        # Alpha goes, chosen, and another program takes its client index (its first window gets
+        # alpha's XID).  The viewer's choice was of alpha, not of whatever has that index: the
+        # relay's flags for the index must go with alpha.  Once the server has seen alpha go,
+        # nothing else here connects to take the index first.
+        alpha.close()
+        apps = wait_apps(srv, lambda apps: not by_id(apps, a["id"]))
+        expect(not by_id(apps, a["id"]), "alpha is still listed after it went: %r" % apps)
+        gamma = XConn(srv)
+        gwin = gamma.window("gamma", 40, 300, 200, 100)
+        expect(gwin == axid, "gamma's window is %#x, alpha's was %#x: gamma did not take alpha's client index" %
+               (gwin, axid))
+        apps = wait_apps_sent(c, lambda apps: titled(apps, "gamma"))
+        g = titled(apps or [], "gamma")
+        expect(g and g["id"] != a["id"] and g["selected"] is False, "gamma in the list: %r" % apps_sent(c))
+        c.settle()
+        expect(not window_titled(c, "gamma"), "gamma's window was sent, gamma not chosen: %r" %
+               list(c.windows.values()))
+        g = titled(ask_apps(srv).get("applications"), "gamma")
+        expect(g and g["relayed"] is False, "an information request says of gamma: %r" % g)
+        # nor what it copies
+        n = len(c.packets)
+        gamma.own("CLIPBOARD", gwin)
+        c.pump(1.0)
+        expect(not [p for p in c.packets[n:] if p[0] == "clipboard-token"],
+               "what gamma copied went to the client, gamma not chosen")
+    finally:
+        alpha.close()
+        if gamma:
+            gamma.close()
+
+
 def clip_paste(c, rid, selection, serving=(), seconds=8):
     """The client pastes: what it is given (bytes), or None if told there
     is nothing.  Meanwhile the (XConn, text) of serving answer what they
