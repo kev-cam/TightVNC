@@ -1441,7 +1441,7 @@ coreReload(fd_set *rm)
 {
     CoreImage *old = coreCur, *im;
     CARD32 t0 = GetTimeInMillis();
-    char why[256], what[XL_PATH + 256], note[160], was[160];
+    char why[XL_WHY], what[XL_PATH + 256], note[160], was[160];
     unsigned long j;
     int counts[XPRA_CONN_ADOPT + 1];
 
@@ -1590,7 +1590,7 @@ coreStart(void)
 {
     const char *test = getenv("TIGHTVNC_TEST_XPRA_BACKLOG");
     long limit = test ? atol(test) : 0;
-    char why[256], what[XL_PATH + 256], note[160];
+    char why[XL_WHY], what[XL_PATH + 256], note[160];
     CoreImage *im;
 
     /*

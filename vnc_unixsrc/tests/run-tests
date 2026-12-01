@@ -518,6 +518,20 @@ def bad_relays(ctx):
     except Skip:
         pass
 
+    # the same in a directory with a long name: the reason names both files, and comes whole (cut at 255
+    # bytes, it lost its end where the test's directory has a long path, as on nas3)
+    try:
+        deep = "d" * 200
+        os.makedirs(os.path.join(ctx.dir, deep), exist_ok=True)
+        lib = tv_lib(ctx, os.path.join(deep, "libtvpath.so"))
+        stub = stub_needing(ctx, os.path.join(deep, "stub-0-path.so"), lib)
+        os.unlink(lib)
+        os.mkfifo(lib, 0o644)
+        cases.append(("a relay that needs a FIFO by its path, in a directory with a long name", stub,
+                      " needs %s by path: a relay names its libraries by soname" % lib))
+    except Skip:
+        pass
+
     # headers that would have glibc read what the checks did not, or read outside the image: a fault in
     # dlopen, or a NODELETE relay loaded, which would never go
     try:

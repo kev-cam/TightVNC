@@ -26,6 +26,8 @@
 #include <stdint.h>
 
 #define XL_PATH		4096	/* bytes of a path (PATH_MAX on Linux) */
+/* bytes of a reason (a why): it may name two files, and must come whole */
+#define XL_WHY		(2 * XL_PATH + 256)
 
 /* the running X server's executable: read once, at start-up */
 typedef struct {
