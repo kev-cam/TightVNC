@@ -62,3 +62,28 @@ for f in Xvnc/programs/Xserver/Xvnc vncviewer/vncviewer \
   fi
 
 done
+
+# Installing the X server's Xpra relay, which Xvnc loads from ../lib/tightvnc
+# beside itself (without it, Xvnc -xpra does not start), as "make install"
+# puts it there: by rename, as a new inode, so that a server loading it
+# never sees a file half written, the one it replaces kept as
+# xpra-relay.so.prev.  Its directory must not be writable by the group: the
+# copied Xvnc is not, and the server refuses a relay in such a directory.
+
+relay=Xvnc/programs/Xserver/hw/vnc/xpra-relay.so
+relay_dst=$bin_dst/../lib/tightvnc
+if [ ! -f $relay ]; then
+  echo "$relay has not been built: Xvnc will not start with -xpra"
+elif mkdir -p "$relay_dst" && chmod 0755 "$relay_dst"; then
+  if cmp -s $relay "$relay_dst/xpra-relay.so"; then
+    echo "xpra-relay.so hasn't changed"
+  else
+    echo "Copying $relay -> $relay_dst/xpra-relay.so"
+    cp -f $relay "$relay_dst/xpra-relay.so.new" &&
+      chmod 0644 "$relay_dst/xpra-relay.so.new" &&
+      if [ -f "$relay_dst/xpra-relay.so" ]; then
+        ln -f "$relay_dst/xpra-relay.so" "$relay_dst/xpra-relay.so.prev"
+      fi &&
+      mv -f "$relay_dst/xpra-relay.so.new" "$relay_dst/xpra-relay.so"
+  fi
+fi

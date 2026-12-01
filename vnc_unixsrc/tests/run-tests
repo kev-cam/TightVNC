@@ -946,16 +946,19 @@ def test_install(start, ctx):
         with open(os.path.join(tree, name), "w") as f:
             f.write("#!/bin/sh\n" if mode & 0o100 else ".TH STAND-IN 1\n")
         os.chmod(os.path.join(tree, name), mode)
-    # an object of the server's, and one of the relay's (xpra.pic.o: in the relay, not the server)
+    # an object of the server's, and one of the relay's (xpra.pic.o: in the relay, not the server); and
+    # relay.ldflags, what the relay needs of the server, which the server is linked with
     paths = {"src": os.path.join(vnc, "init.c"), "obj": os.path.join(vnc, "init.o"),
              "picsrc": os.path.join(vnc, "xpra.c"), "pic": os.path.join(vnc, "xpra.pic.o"),
+             "ldflags": os.path.join(vnc, "relay.ldflags"),
              "server": os.path.join(tree, "Xvnc", "programs", "Xserver", "Xvnc"),
              "relay": os.path.join(vnc, "xpra-relay.so")}
-    for key in ("src", "obj", "picsrc", "pic"):
+    for key in ("src", "obj", "picsrc", "pic", "ldflags"):
         open(paths[key], "w").close()
     t = time.time() - 100
-    # all built, the relay after the server (as when it alone was built again)
-    built = {"src": 0, "obj": 10, "server": 20, "picsrc": 0, "pic": 22, "relay": 25}
+    # all built, the relay after the server (as when it alone was built again, needing nothing new of
+    # the server: relay.ldflags is written only when that changes)
+    built = {"src": 0, "obj": 10, "ldflags": 15, "server": 20, "picsrc": 0, "pic": 22, "relay": 25}
 
     def times(**when):
         for key, at in dict(built, **when).items():
@@ -974,6 +977,9 @@ def test_install(start, ctx):
                              ("init.o newer than Xvnc", {"obj": 30}, "did not finish"),
                              ("xpra.c newer than xpra.pic.o", {"picsrc": 30}, "has changed since it was compiled"),
                              ("xpra.pic.o newer than the relay", {"pic": 30}, "did not finish"),
+                             # a relay that needs more of the server, built, and the server not linked
+                             # since: the server would refuse it
+                             ("relay.ldflags newer than Xvnc", {"ldflags": 30}, "did not finish"),
                              ("the relay removed", None, "has not been built")):
         if when is None:
             os.rename(paths["relay"], paths["relay"] + ".away")
@@ -984,6 +990,39 @@ def test_install(start, ctx):
                "make install with %s: %s" % (case, (r.stdout + r.stderr)[-400:]))
         expect(not os.path.exists(stale), "make install with %s put things in all the same" % case)
     os.rename(paths["relay"] + ".away", paths["relay"])
+
+    # Installed again, the relay it replaces is kept as .prev, to go back to; but not when the same
+    # relay is installed again, as .prev would then be a copy of it and the way back lost.  And
+    # uninstall takes away the relay, .prev, a .new an install stopped part way left, and the
+    # directory.
+    times()
+    prev = os.path.join(ctx.dir, "prev")
+    inst = os.path.join(prev, "usr", "local", "lib", "tightvnc", "xpra-relay.so")
+
+    def text(path):
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return f.read()
+
+    one = text(paths["relay"])
+    for step, (other, kept) in enumerate(((None, None), ("another relay\n", one), (None, one)), 1):
+        if other:
+            with open(paths["relay"], "w") as f:
+                f.write(other)
+            times()
+        r = install(prev)
+        expect(r.returncode == 0 and text(inst) == text(paths["relay"]),
+               "make install %d of the stand-ins: %s" % (step, (r.stdout + r.stderr)[-400:]))
+        expect(text(inst + ".prev") == kept, "after install %d of the stand-ins (%s), .prev holds %r, not %r" %
+               (step, "another relay" if other else "the same relay", text(inst + ".prev"), kept))
+    open(inst + ".new", "w").close()
+    r = subprocess.run(["make", "-C", tree, "uninstall", "DESTDIR=" + prev, "PREFIX=/usr/local"],
+                       capture_output=True, text=True)
+    expect(r.returncode == 0 and not os.path.exists(os.path.dirname(inst)),
+           "make uninstall of the stand-ins left %s: %s" %
+           (os.listdir(os.path.dirname(inst)) if os.path.isdir(os.path.dirname(inst)) else inst,
+            (r.stdout + r.stderr)[-400:]))
 
     # The real tree: what is built goes in, under the names the script runs.
     # Where, said on the command line: PREFIX may be in the environment, or
@@ -1005,8 +1044,8 @@ def test_install(start, ctx):
         script = f.read()
     expect("$buildId = '%s';" % tree_id in script and "@BUILD_ID@" not in script,
            "the installed tightvncserver was not given the build %s" % tree_id)
-    # the X server's Xpra relay, where the installed server looks for it; installed again, the one
-    # it replaces is kept as .prev
+    # the X server's Xpra relay, where the installed server looks for it; installed again, the same
+    # relay goes in anew (a new inode), and the one it replaces, the same, is not kept as .prev
     relay = os.path.join(dest, "usr", "local", "lib", "tightvnc", "xpra-relay.so")
     expect(os.path.isfile(relay) and os.stat(relay).st_mode & 0o7777 == 0o644,
            "the relay was not installed with mode 0644: %s" % r.stdout[-400:])
@@ -1014,8 +1053,8 @@ def test_install(start, ctx):
     r = subprocess.run(["make", "-C", TOP, "install", "DESTDIR=" + dest, "PREFIX=/usr/local"],
                        capture_output=True, text=True)
     expect(r.returncode == 0, "make install, again: " + (r.stdout + r.stderr)[-600:])
-    expect(os.path.isfile(relay + ".prev") and os.stat(relay + ".prev").st_ino == first and
-           os.stat(relay).st_ino != first, "a second install did not keep the relay it replaced as .prev")
+    expect(os.stat(relay).st_ino != first, "a second install did not put the relay in anew")
+    expect(not os.path.exists(relay + ".prev"), "a second install of the same relay kept it as .prev")
 
     # a home directory of its own, with a short name: the socket goes in it
     home = tempfile.mkdtemp(prefix="tvnc-")
@@ -1089,13 +1128,59 @@ def test_install(start, ctx):
                            env=env, capture_output=True, timeout=30)
         shutil.rmtree(home, ignore_errors=True)
 
-    # and uninstall takes the relay away, the one kept and the directory too
+    # and uninstall takes the relay away, a .new an install stopped part way left, and the directory too
+    open(relay + ".new", "w").close()
     r = subprocess.run(["make", "-C", TOP, "uninstall", "DESTDIR=" + dest, "PREFIX=/usr/local"],
                        capture_output=True, text=True)
     expect(r.returncode == 0, "make uninstall: " + (r.stdout + r.stderr)[-600:])
     expect(not os.path.exists(os.path.dirname(relay)), "make uninstall left %s: %s" %
            (os.listdir(os.path.dirname(relay)) if os.path.isdir(os.path.dirname(relay)) else relay,
             r.stdout[-400:]))
+
+
+def test_vncinstall(start, ctx):
+    """vncinstall puts the Xpra relay where the Xvnc it copies loads it from, which then starts with -xpra"""
+    if not tree_server(ctx):
+        raise Skip("the server under test is not this tree's")
+    tree_relay = os.path.join(WIRE_SRC, "xpra-relay.so")
+    bindir = os.path.join(ctx.dir, "inst", "bin")
+    os.makedirs(bindir)
+    relay = os.path.join(ctx.dir, "inst", "lib", "tightvnc", "xpra-relay.so")
+
+    def vncinstall():
+        r = subprocess.run(["sh", "vncinstall", bindir], cwd=TOP, capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        return r.stdout + r.stderr
+
+    def content(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    out = vncinstall()
+    expect(os.path.isfile(relay), "vncinstall did not install the relay: %s" % out[-400:])
+    expect(content(relay) == content(tree_relay), "the relay vncinstall installed is not the tree's")
+    # no more writable than the Xvnc copied (mode 0555), nor is its directory: the server's rules
+    expect(os.stat(relay).st_mode & 0o7777 == 0o644 and os.stat(os.path.dirname(relay)).st_mode & 0o777 == 0o755,
+           "the relay has mode %o, its directory %o" % (os.stat(relay).st_mode & 0o7777,
+                                                        os.stat(os.path.dirname(relay)).st_mode & 0o7777))
+    srv = Server(os.path.join(bindir, "Xvnc"), ctx.dir)
+    try:
+        expect("relay loaded from %s (" % os.path.realpath(relay) in loaded_line(srv),
+               "the Xvnc vncinstall copied did not load the relay it installed: %s" % srv.tail(5))
+    finally:
+        srv.stop()
+
+    # run again: the same relay is left as it is; another there is replaced, as a new inode, and kept as .prev
+    ino = os.stat(relay).st_ino
+    out = vncinstall()
+    expect("xpra-relay.so hasn't changed" in out and os.stat(relay).st_ino == ino and
+           not os.path.exists(relay + ".prev"), "vncinstall again: %s" % out[-400:])
+    with open(relay, "wb") as f:
+        f.write(b"another relay\n")
+    out = vncinstall()
+    expect(content(relay) == content(tree_relay) and os.stat(relay).st_ino != ino and
+           content(relay + ".prev") == b"another relay\n",
+           "vncinstall over another relay: %s" % out[-400:])
 
 
 def git_head():

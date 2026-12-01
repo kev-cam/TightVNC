@@ -48,12 +48,15 @@ PROGRAMS = \
 # It stops if a source has changed since it was compiled (after a git pull,
 # say), or if the X server's last build did not get as far as linking it:
 # what would go in is then the programs from before, not what the tree has.
-# Only sources that have an object are looked at, so a file the build does
-# not compile cannot stop it.  The vncserver script goes in with the commit
-# it is installed from (build-id) written into it, for its -version.  The X
+# (The server is linked after the relay, with what the relay needs of it,
+# relay.ldflags: a server older than that file lacks some of it.)  Only
+# sources that have an object are looked at, so a file the build does not
+# compile cannot stop it.  The vncserver script goes in with the commit it
+# is installed from (build-id) written into it, for its -version.  The X
 # server's Xpra relay goes in by rename, as a new inode, so that a server
 # that has it mapped, or is loading it, never sees a file half written;
-# xpra-relay.so.prev is the one it replaced (mv it back to go back).
+# xpra-relay.so.prev is the last one it replaced that differed from it (mv
+# it back to go back), which installing the same relay again leaves alone.
 install:
 	@if [ ! -x Xvnc/programs/Xserver/Xvnc ]; then \
 	    echo "*** The X server has not been built: run make (or make server) first."; \
@@ -74,7 +77,8 @@ install:
 	    exit 1; \
 	fi
 	@if [ -n "$$(find Xvnc -name '*.o' ! -name '*.pic.o' -newer Xvnc/programs/Xserver/Xvnc 2>/dev/null | head -1)" ] || \
-	    [ -n "$$(find Xvnc -name '*.pic.o' -newer $(RELAY) 2>/dev/null | head -1)" ]; then \
+	    [ -n "$$(find Xvnc -name '*.pic.o' -newer $(RELAY) 2>/dev/null | head -1)" ] || \
+	    [ Xvnc/programs/Xserver/hw/vnc/relay.ldflags -nt Xvnc/programs/Xserver/Xvnc ]; then \
 	    echo "*** The X server's last build did not finish: run make (or make server) first."; \
 	    exit 1; \
 	fi
@@ -98,12 +102,14 @@ install:
 	done
 	@$(INSTALL) -d "$(DESTDIR)$(RELAYDIR)" && \
 	$(INSTALL) -m 644 $(RELAY) "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.new" && \
-	if [ -f "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" ]; then \
+	if [ -f "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" ] && \
+	    ! cmp -s "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.new" "$(DESTDIR)$(RELAYDIR)/xpra-relay.so"; then \
 	    ln -f "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.prev"; fi && \
 	mv -f "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.new" "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" && \
 	echo "installed $(DESTDIR)$(RELAYDIR)/xpra-relay.so"
 
-# takes away exactly the files "make install" puts there
+# takes away exactly the files "make install" puts there (the relay's .new
+# too, which an install stopped part way leaves)
 uninstall:
 	@for p in $(PROGRAMS); do \
 	    rest=$${p#*:}; name=$${rest%%:*}; \
@@ -111,7 +117,8 @@ uninstall:
 		if [ -f "$$f" ]; then unlink "$$f" && echo "removed $$f"; fi; \
 	    done; \
 	done
-	@for f in "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.prev"; do \
+	@for f in "$(DESTDIR)$(RELAYDIR)/xpra-relay.so" "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.prev" \
+	    "$(DESTDIR)$(RELAYDIR)/xpra-relay.so.new"; do \
 	    if [ -f "$$f" ]; then unlink "$$f" && echo "removed $$f"; fi; \
 	done; \
 	rmdir "$(DESTDIR)$(RELAYDIR)" 2>/dev/null || :

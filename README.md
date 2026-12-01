@@ -72,6 +72,7 @@ Debian uses, which are the names the `vncserver` script in this tree runs:
 | `vncpasswd/vncpasswd` | `bin/tightvncpasswd` |
 | `vncconnect/vncconnect` | `bin/tightvncconnect` |
 | `vncviewer/vncviewer` | `bin/xtightvncviewer` |
+| `Xvnc/programs/Xserver/hw/vnc/xpra-relay.so` | `lib/tightvnc/xpra-relay.so` (the one it replaces kept as `.prev`) |
 
 and their manual pages in `share/man/man1`. After a `git pull`, run `make`
 before `make install`: install stops if a source has changed since it was

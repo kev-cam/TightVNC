@@ -312,7 +312,8 @@ A server that predates this release dies of SIGUSR2;
 \fBtightvncserver \-reload\fR checks that first.
 .PP
 Files: \fIPREFIX/lib/tightvnc/xpra\-relay.so\fR, and
-\fIxpra\-relay.so.prev\fR, the one it replaced.
+\fIxpra\-relay.so.prev\fR, the last relay it replaced that differed from
+it (installing the same relay again leaves it as it is).
 .SH BUGS
 There are many security problems in current Xvnc implementation. It's
 recommended to restrict network access to Xvnc servers from untrusted
