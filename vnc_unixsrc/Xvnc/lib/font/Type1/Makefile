@@ -8,6 +8,11 @@ all: $(OBJS)
 %.o: %.c
 	$(CC) -c $(CPPFLAGS) $(CFLAGS) $(INCS) $(DEFS) -o $@ $<
 
+# A change to one of this directory's headers is compiled in by a plain
+# make: VM_SIZE in util.h, for one, is used by fontfcn.c only, which would
+# otherwise keep the size it was first compiled with.
+$(OBJS): $(wildcard *.h)
+
 clean:
 	$(RM) $(OBJS)
 

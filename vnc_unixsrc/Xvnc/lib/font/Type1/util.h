@@ -60,8 +60,16 @@ typedef int boolean;
 #define MAX_NAME_LEN          (128)
  
 /* this is the size of memory allocated for reading fonts */
- 
-#define VM_SIZE               (50*1024)
+
+/*
+ * One block, allocated when the first Type1 font is opened and used again
+ * for each font after it: the whole of one font has to fit.  The 50 KB of
+ * 1991 do not hold the Type1 fonts systems install now (the URW fonts in
+ * /usr/share/fonts/X11/Type1 are up to 166 KB), and opening one of those
+ * failed with BadAlloc, which ends most Xt programs (xtightvncviewer in a
+ * TightVNC desktop, for one).
+ */
+#define VM_SIZE               (1024*1024)
 /***================================================================***/
  
 #ifndef MIN

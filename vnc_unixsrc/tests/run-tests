@@ -1061,6 +1061,47 @@ def test_named_colours(start, ctx):
            % (pixel, (r.stdout + r.stderr).strip()))
 
 
+TYPE1_DIRS = ["/usr/share/fonts/X11/Type1", "/usr/share/X11/fonts/Type1", "/usr/X11R6/lib/X11/fonts/Type1"]
+
+
+def type1_fonts(directory):
+    """(file, name at 12 pixels) for each Type1 font file DIRECTORY's
+    fonts.dir lists, by the first name it gives the file."""
+    seen, fonts = set(), []
+    with open(os.path.join(directory, "fonts.dir"), errors="replace") as f:
+        next(f, None)                                   # the count
+        for line in f:
+            file, _, name = line.strip().partition(" ")
+            fields = name.split("-")
+            if not file.endswith((".pfa", ".pfb")) or file in seen or len(fields) != 15:
+                continue
+            seen.add(file)
+            fields[7:11] = ["12", "120", "75", "75"]    # pixels, points, resolution
+            fonts.append((file, "-".join(fields)))
+    return fonts
+
+
+def test_type1_fonts(start, ctx):
+    """Type1 fonts of today open: they did not fit the rasteriser's memory (BadAlloc, the end of most Xt programs)"""
+    d = next((d for d in TYPE1_DIRS if os.path.exists(os.path.join(d, "fonts.dir"))), None)
+    if not d:
+        raise Skip("no Type1 fonts on this machine (xfonts-scalable)")
+    fonts = type1_fonts(d)
+    if not fonts:
+        raise Skip(d + "/fonts.dir names no Type1 font file")
+    largest = max(os.path.getsize(os.path.join(d, f)) for f, _ in fonts)
+    srv = start(args=("-fp", ",".join([d + "/"] + [m + "/" for m in FONT_DIRS if os.path.isdir(m)])))
+    x = XConn(srv)
+    try:
+        failed = [(f, errors) for f, name in fonts for errors in [x.load_font(name)] if errors]
+    finally:
+        x.close()
+    names = {BAD_ALLOC: "BadAlloc", BAD_NAME: "BadName"}
+    expect(not failed, "%d of the %d Type1 fonts in %s (the largest %d bytes) do not open: %s" % (
+        len(failed), len(fonts), d, largest,
+        ", ".join("%s (%s)" % (f, "/".join(names.get(e, str(e)) for e in errors)) for f, errors in failed[:6])))
+
+
 def test_output_stress(start, ctx):
     """fast output and scrolling: nothing is lost on the way to the client"""
     need("xterm")
@@ -1750,6 +1791,18 @@ x_io_error_quiet = X_IO_ERROR_HANDLER(lambda dpy: 0)
 x_io_error_go_on = X_IO_ERROR_EXIT_HANDLER(lambda dpy, data: None)
 
 
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("display", ctypes.c_void_p), ("resourceid", ctypes.c_ulong),
+                ("serial", ctypes.c_ulong), ("error_code", ctypes.c_ubyte), ("request_code", ctypes.c_ubyte),
+                ("minor_code", ctypes.c_ubyte)]
+
+
+# For a request a test expects may fail: the error is kept, where Xlib's
+# own handler would end the process
+X_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
+BAD_ALLOC, BAD_NAME = 11, 15
+
+
 class XConn:
     """The test's own X connection, through libX11: a window that is shown,
     selections taken with it (and pastes from it answered), other programs'
@@ -1810,6 +1863,28 @@ class XConn:
 
     def atom(self, name):
         return self.x.XInternAtom(self.dpy, name.encode(), 0)
+
+    def load_font(self, name):
+        """Open the font NAME and free it again: None if it opened, else the
+        codes of the X errors it gave (BAD_NAME for a name the server does
+        not have: Xlib then returns no font and calls no handler)."""
+        x, errors = self.x, []
+        handler = X_ERROR_HANDLER(lambda dpy, e: errors.append(e.contents.error_code) or 0)
+        x.XSetErrorHandler.restype = ctypes.c_void_p
+        x.XSetErrorHandler.argtypes = [X_ERROR_HANDLER]
+        x.XLoadQueryFont.restype = ctypes.c_void_p
+        x.XLoadQueryFont.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        x.XFreeFont.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        old = x.XSetErrorHandler(handler)
+        try:
+            font = x.XLoadQueryFont(self.dpy, name.encode())
+            x.XSync(self.dpy, 0)
+            if font:
+                x.XFreeFont(self.dpy, font)
+                x.XSync(self.dpy, 0)
+        finally:
+            x.XSetErrorHandler(X_ERROR_HANDLER(old) if old else X_ERROR_HANDLER())
+        return None if font and not errors else (errors or [BAD_NAME])
 
     def window(self, title, x, y, w, h, transient_for=None, kind=None, own=None, sync=True, parent=None,
                state=None):
