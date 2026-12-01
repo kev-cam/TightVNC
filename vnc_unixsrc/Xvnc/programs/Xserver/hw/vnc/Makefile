@@ -24,8 +24,11 @@ RELAY_CC = $(CC) -c -fPIC -fvisibility=hidden $(CPPFLAGS) $(CFLAGS) $(DEFS) $(IN
 RELAY_LIBS = -Wl,--as-needed -lm -lz -ljpeg
 # What the relay must never use: each keeps a pointer into it in the server,
 # makes a registration only it could undo, closes an fd behind the core's
-# back, or ends the server (xpra_mod.h).
-RELAY_FORBIDDEN = AddCallback|DeleteCallback|DeleteCallbackList|CallCallbacks|RegisterBlockAndWakeupHandlers|RemoveBlockAndWakeupHandlers|TimerSet|TimerCancel|TimerFree|TimerForce|TimerCheck|AddEnabledDevice|RemoveEnabledDevice|QueueWorkProc|CreateNewResourceType|CreateNewResourceClass|Allocate[A-Za-z]*Private[A-Za-z]*|AddExtension|AddInputDevice|Register[A-Za-z]*Device|Init[A-Za-z]*DeviceStruct|RegisterFPEFunctions|OsSignal|signal|sigaction|sigprocmask|pthread_sigmask|bsd_signal|__sysv_signal|sigset|atexit|__cxa_atexit|on_exit|pthread_atfork|pthread_create|fork|vfork|system|popen|execl|execle|execlp|execv|execve|execvp|dlopen|dlmopen|dlclose|exit|_exit|_Exit|abort|__assert_fail|FatalError|UseMsg|GiveUp|AbortServer|close|close_range|closefrom|dup2|dup3|ProcVector|SwappedProcVector|InitialVector|EventSwapVector|ReplySwapVector|k5_Vector|ClientStateCallback|xpra.*
+# back, starts a process, or ends the server (xpra_mod.h).  Names as the
+# relay imports them: glibc links atexit, at_quick_exit and pthread_atfork
+# into the caller, which then imports __cxa_atexit, __cxa_at_quick_exit and
+# __register_atfork.
+RELAY_FORBIDDEN = AddCallback|DeleteCallback|DeleteCallbackList|CallCallbacks|RegisterBlockAndWakeupHandlers|RemoveBlockAndWakeupHandlers|TimerSet|TimerCancel|TimerFree|TimerForce|TimerCheck|AddEnabledDevice|RemoveEnabledDevice|QueueWorkProc|CreateNewResourceType|CreateNewResourceClass|Allocate[A-Za-z]*Private[A-Za-z]*|AddExtension|AddInputDevice|Register[A-Za-z]*Device|Init[A-Za-z]*DeviceStruct|RegisterFPEFunctions|OsSignal|signal|sigaction|sigprocmask|pthread_sigmask|bsd_signal|__sysv_signal|sigset|atexit|__cxa_atexit|on_exit|pthread_atfork|__register_atfork|pthread_create|fork|vfork|system|popen|execl|execle|execlp|execv|execve|execvp|execvpe|fexecve|posix_spawn|posix_spawnp|clone|dlopen|dlmopen|dlclose|exit|_exit|_Exit|quick_exit|at_quick_exit|__cxa_at_quick_exit|pthread_exit|abort|raise|kill|__assert_fail|FatalError|UseMsg|GiveUp|AbortServer|close|close_range|closefrom|dup2|dup3|ProcVector|SwappedProcVector|InitialVector|EventSwapVector|ReplySwapVector|k5_Vector|ClientStateCallback|xpra.*
 
 # The release, and the commit the server is built from (vnc_unixsrc/build-id):
 # -version, the log and the Xpra hello say both.  buildid.h is written
@@ -71,14 +74,29 @@ xpra.pic.o: xpra.c xpra_mod.h xpra_abi.h xpra_wire.h buildid.h relaydigest.h
 xpra_wire.pic.o: xpra_wire.c xpra_wire.h
 	$(RELAY_CC) -o $@ xpra_wire.c
 
-# written as .new and renamed: a file a server has mapped is never changed
+# Written as .new and renamed: a file a server has mapped is never changed.
+# Each list nm makes of its names goes through grep, whose status is the
+# answer: 0, a name found, refuses the relay; 1, none, lets it through; any
+# other (a pattern grep cannot read) refuses it, as nm failing does: a check
+# that could not be made has not passed.
 $(RELAY): $(RELAY_OBJS) xpra-relay.map
 	$(CC) -shared $(LDFLAGS) -Wl,--version-script=xpra-relay.map -o $@.new $(RELAY_OBJS) $(RELAY_LIBS)
-	@bad=`nm -D --undefined-only $@.new | awk '{ n = $$NF; sub(/@.*/, "", n); print n }' | \
-	    grep -E -x '$(RELAY_FORBIDDEN)' | tr '\n' ' '`; \
-	if [ -n "$$bad" ]; then echo "*** the Xpra relay must not use: $$bad(see xpra_mod.h)"; rm -f $@.new; exit 1; fi; \
-	more=`nm -D --defined-only $@.new | awk '{ print $$NF }' | grep -v -x xpraRelayEntry | tr '\n' ' '`; \
-	if [ -n "$$more" ]; then echo "*** the Xpra relay exports more than xpraRelayEntry: $$more"; rm -f $@.new; exit 1; fi
+	@refuse() { echo "*** $$*"; rm -f $@.new $@.nm; exit 1; }; \
+	nm -D --undefined-only $@.new > $@.nm || refuse "nm failed on $@.new"; \
+	bad=`awk '{ n = $$NF; sub(/@.*/, "", n); print n }' $@.nm | grep -E -x '$(RELAY_FORBIDDEN)'`; \
+	case $$? in \
+	0) refuse "the Xpra relay must not use:" $$bad "(see xpra_mod.h)";; \
+	1) ;; \
+	*) refuse "RELAY_FORBIDDEN is not a valid pattern";; \
+	esac; \
+	nm -D --defined-only $@.new > $@.nm || refuse "nm failed on $@.new"; \
+	more=`awk '{ print $$NF }' $@.nm | grep -v -x xpraRelayEntry`; \
+	case $$? in \
+	0) refuse "the Xpra relay exports more than xpraRelayEntry:" $$more;; \
+	1) ;; \
+	*) refuse "grep failed on the names the Xpra relay exports";; \
+	esac; \
+	rm -f $@.nm
 	mv -f $@.new $@
 
 # what Xvnc must define for the relay: the symbols it leaves undefined that
@@ -103,7 +121,7 @@ relay-cc.txt: FORCE
 
 clean:
 	$(RM) $(OBJS) libvnc.a buildid.h buildid.h.new relaydigest.h relaydigest.h.new xpra.o xpra_wire.o \
-	    $(RELAY_OBJS) $(RELAY) $(RELAY).new relay.ldflags relay.ldflags.new relay.ldflags.libs \
+	    $(RELAY_OBJS) $(RELAY) $(RELAY).new $(RELAY).nm relay.ldflags relay.ldflags.new relay.ldflags.libs \
 	    relay-cc.txt relay-cc.txt.new
 
 install:

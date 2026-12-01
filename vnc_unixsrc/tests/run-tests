@@ -3682,8 +3682,10 @@ RELAY_FORBIDDEN = (
     "RemoveEnabledDevice|QueueWorkProc|CreateNewResourceType|CreateNewResourceClass|"
     "Allocate[A-Za-z]*Private[A-Za-z]*|AddExtension|AddInputDevice|Register[A-Za-z]*Device|"
     "Init[A-Za-z]*DeviceStruct|RegisterFPEFunctions|OsSignal|signal|sigaction|sigprocmask|pthread_sigmask|"
-    "bsd_signal|__sysv_signal|sigset|atexit|__cxa_atexit|on_exit|pthread_atfork|pthread_create|fork|vfork|"
-    "system|popen|execl|execle|execlp|execv|execve|execvp|dlopen|dlmopen|dlclose|exit|_exit|_Exit|abort|"
+    "bsd_signal|__sysv_signal|sigset|atexit|__cxa_atexit|on_exit|pthread_atfork|__register_atfork|"
+    "pthread_create|fork|vfork|system|popen|execl|execle|execlp|execv|execve|execvp|execvpe|fexecve|"
+    "posix_spawn|posix_spawnp|clone|dlopen|dlmopen|dlclose|exit|_exit|_Exit|quick_exit|at_quick_exit|"
+    "__cxa_at_quick_exit|pthread_exit|abort|raise|kill|"
     "__assert_fail|FatalError|UseMsg|GiveUp|AbortServer|close|close_range|closefrom|dup2|dup3|ProcVector|"
     "SwappedProcVector|InitialVector|EventSwapVector|ReplySwapVector|k5_Vector|ClientStateCallback|xpra.*")
 
@@ -3943,6 +3945,90 @@ def relay_ldflags_toy(ctx):
         got = f.read()
     expect(got == "-Wl,--require-defined=MakeAtom\n", "the relay.ldflags rule on a relay that calls crc32, "
            "sqrt and MakeAtom gives %r" % got)
+
+
+def test_relay_refused_at_build(start, ctx):
+    """the build refuses a relay that uses what it must not or exports more than its entry, or that it cannot check"""
+    need("make", "nm")
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        raise Skip("no C compiler")
+    # hw/vnc/Makefile's rule for the relay, its RELAY_LIBS and RELAY_FORBIDDEN, on toy relays
+    with open(os.path.join(WIRE_SRC, "Makefile")) as f:
+        lines = f.read().splitlines()
+    i = next(k for k, line in enumerate(lines) if line.startswith("$(RELAY): "))
+    j = i + 1
+    while j < len(lines) and lines[j].startswith("\t"):
+        j += 1
+    libs = next(line for line in lines if line.startswith("RELAY_LIBS = "))
+    forbidden = next(line for line in lines if line.startswith("RELAY_FORBIDDEN = "))
+    toy = private_dir(os.path.join(ctx.dir, "toy"), 0o700)
+    # an nm that fails when asked for what a file imports, and one when asked for what it exports
+    failing = {}
+    for kind in ("--undefined-only", "--defined-only"):
+        failing[kind] = private_dir(os.path.join(ctx.dir, "nm" + kind), 0o700)
+        with open(os.path.join(failing[kind], "nm"), "w") as f:
+            f.write("#!/bin/sh\ncase \" $* \" in *\" %s \"*) echo 'nm: out of memory' >&2; exit 1;; esac\n"
+                    "exec %s \"$@\"\n" % (kind, shutil.which("nm")))
+        os.chmod(f.name, 0o755)
+    entry = "int xpraRelayEntry(int x) { return x; }\n"
+
+    def build(source, exports=("xpraRelayEntry",), patterns=forbidden, path=None):
+        """make of the toy relay: (status, what make said, the files left in its directory)."""
+        for name in os.listdir(toy):
+            os.unlink(os.path.join(toy, name))
+        with open(os.path.join(toy, "toy.c"), "w") as f:
+            f.write(source)
+        r = subprocess.run([cc, "-c", "-fPIC", "-o", os.path.join(toy, "toy.o"), os.path.join(toy, "toy.c")],
+                           capture_output=True, text=True)
+        expect(r.returncode == 0, "the toy relay does not compile: " + r.stderr[-300:])
+        with open(os.path.join(toy, "xpra-relay.map"), "w") as f:
+            f.write("{ global: %s; local: *; };\n" % "; ".join(exports))
+        with open(os.path.join(toy, "Makefile"), "w") as f:
+            f.write("RELAY = toy.so\nRELAY_OBJS = toy.o\n%s\n%s\n\n%s\n" % (libs, patterns, "\n".join(lines[i:j])))
+        env = make_env()
+        if path:
+            env["PATH"] = path + os.pathsep + env.get("PATH", "")
+        r = subprocess.run(["make", "-C", toy, "CC=" + cc, "toy.so"], env=env, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr, sorted(set(os.listdir(toy)) - {"toy.c", "toy.o", "xpra-relay.map",
+                                                                                "Makefile"})
+
+    rc, said, left = build(entry)
+    expect(rc == 0 and left == ["toy.so"] and "***" not in said, "a toy relay that does nothing wrong: status %d, "
+           "%s left: %s" % (rc, left, said[-400:]))
+    plain = set(nm_names(os.path.join(toy, "toy.so"), "--undefined-only"))
+
+    # A call of each kind the list forbids beside abort: it starts a process, ends the server (by a
+    # signal or not), or registers what only it could undo.  Each has the relay import a name, not
+    # always its own (glibc's at_quick_exit and pthread_atfork are linked into the caller, which
+    # imports __cxa_at_quick_exit and __register_atfork), and the refusal must name every one.
+    calls = ("abort", "kill", "posix_spawn", "quick_exit", "at_quick_exit", "pthread_atfork")
+    rc, said, left = build("".join("extern int %s();\n" % c for c in calls) +
+                           "int xpraRelayEntry(int x) { return %s; }\n" % " + ".join("%s(x)" % c for c in calls))
+    probe = os.path.join(ctx.dir, "probe.so")
+    r = subprocess.run([cc, "-shared", "-o", probe, os.path.join(toy, "toy.o")], capture_output=True, text=True)
+    expect(r.returncode == 0, "the toy relay does not link: " + r.stderr[-300:])
+    imported = set(nm_names(probe, "--undefined-only")) - plain
+    prefix, suffix = "*** the Xpra relay must not use: ", " (see xpra_mod.h)"
+    named = next((line[len(prefix):-len(suffix)].split() for line in said.splitlines()
+                  if line.startswith(prefix) and line.endswith(suffix)), [])
+    expect(rc != 0 and not left and len(imported) == len(calls) and set(named) == imported,
+           "a toy relay that calls %s, and so imports %s: status %d, %s left, refused for %s: %s" %
+           (", ".join(calls), " ".join(sorted(imported)), rc, left, named, said[-400:]))
+
+    for what, args, why in (
+            ("exports toyMore as well", (entry + "int toyMore(void) { return 1; }\n", ("xpraRelayEntry", "toyMore")),
+             "*** the Xpra relay exports more than xpraRelayEntry: toyMore"),
+            ("is checked against a RELAY_FORBIDDEN grep cannot read", (entry, ("xpraRelayEntry",),
+                                                                     "RELAY_FORBIDDEN = close|Allocate[A-Za-z*"),
+             "*** RELAY_FORBIDDEN is not a valid pattern"),
+            ("is checked by an nm that cannot list its imports",
+             (entry, ("xpraRelayEntry",), forbidden, failing["--undefined-only"]), "*** nm failed on toy.so.new"),
+            ("is checked by an nm that cannot list its exports",
+             (entry, ("xpraRelayEntry",), forbidden, failing["--defined-only"]), "*** nm failed on toy.so.new")):
+        rc, said, left = build(*args)
+        expect(rc != 0 and why in said and not left,
+               "a toy relay that %s: status %d, %s left: %s" % (what, rc, left, said[-400:]))
 
 
 def test_relay_exit_quiet(start, ctx):

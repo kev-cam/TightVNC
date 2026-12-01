@@ -11,6 +11,7 @@
 /vnc_unixsrc/Xvnc/programs/Xserver/hw/vnc/relaydigest.h.new
 /vnc_unixsrc/Xvnc/programs/Xserver/hw/vnc/xpra-relay.so
 /vnc_unixsrc/Xvnc/programs/Xserver/hw/vnc/xpra-relay.so.new
+/vnc_unixsrc/Xvnc/programs/Xserver/hw/vnc/xpra-relay.so.nm
 /vnc_unixsrc/Xvnc/programs/Xserver/hw/vnc/relay.ldflags
 /vnc_unixsrc/Xvnc/programs/Xserver/hw/vnc/relay.ldflags.new
 /vnc_unixsrc/Xvnc/programs/Xserver/hw/vnc/relay.ldflags.libs
