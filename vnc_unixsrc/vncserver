@@ -68,6 +68,14 @@ foreach (@ARGV) {
     &Version() if ($_ eq "-version" || $_ eq "--version");
 }
 
+# Nor does -reload, which signals a server that is running already: it
+# must not go through SanityCheck, which stops for a missing Xtightvnc,
+# xauth or USER.
+
+foreach (@ARGV) {
+    &Reload() if ($_ eq "-reload");
+}
+
 # First make sure we're operating in a sane environment.
 
 &SanityCheck();
@@ -645,6 +653,7 @@ sub Usage
 	"\n".
 	"Usage: $prog [<OPTIONS>] [:<DISPLAY#>]\n".
 	"       $prog -kill :<DISPLAY#>\n".
+	"       $prog -reload :<DISPLAY#>\n".
 	"       $prog -version\n".
 	"\n".
 	"<OPTIONS> are Xtightvnc options, or:\n".
@@ -674,6 +683,10 @@ sub Usage
 	"        -xprasocket <PATH>   the same, on this unix socket\n".
 	"        -xpraport <PORT>     the same, on this TCP port of the loopback\n".
 	"                             interface (no authentication: use ssh -L)\n".
+	"\n".
+	"        -reload :<DISPLAY#>  load that desktop's Xpra relay again (after make\n".
+	"                             install), without restarting the X server: its\n".
+	"                             programs keep running; Xpra viewers reconnect.\n".
 	"\n".
 	"See vncserver and Xtightvnc manual pages for more information.\n");
 }
@@ -734,6 +747,122 @@ sub Kill
     unlink "$vncUserDir/$host$opt{'-kill'}.log" if ($opt{'-clean'});
 
     exit;
+}
+
+
+#
+# Reload: make the Xtightvnc of a display load its Xpra relay again
+# (SIGUSR2), once it is known to be ours and not to die of the signal.
+# Exit status: 0 reloaded, 1 the server says it could not, 2 no answer in
+# time, 3 not signalled.  Called before SanityCheck: it needs no Xtightvnc,
+# xauth or USER, and HOME only for the pid file.
+#
+
+sub Reload
+{
+    my ($arg, $host, $dir, $n, $pid, @found, $caught, $log, $from);
+
+    unless (@ARGV == 2 && $ARGV[0] eq "-reload") {
+	print STDERR "Usage: $prog -reload :<DISPLAY#>\n";
+	exit 3;
+    }
+    $arg = $ARGV[1];
+    require POSIX;
+    $host = (POSIX::uname())[1];
+    $dir = defined($ENV{HOME}) ? "$ENV{HOME}/.vnc" : undef;
+    $arg =~ s/(:\d+)\.\d+$/$1/;
+    if ($arg =~ /^:(\d+)$/) {
+	$n = $1;
+    } elsif ($arg =~ /^\Q$host\E:(\d+)$/) {
+	$n = $1;
+    } else {
+	print STDERR "\nCan't tell if $arg is on $host\n".
+	    "Use -reload :<number> instead\n\n";
+	exit 3;
+    }
+    if (defined($dir) && open(PID, "<", "$dir/$host:$n.pid")) {
+	$pid = <PID>;
+	close(PID);
+	$pid =~ s/\s+$// if (defined($pid));
+	undef $pid unless (defined($pid) && $pid =~ /^\d+$/ && &ServerOf($pid, $n));
+    }
+    unless (defined($pid)) {
+	unless (opendir(PROC, "/proc")) {
+	    print STDERR "$prog: cannot read /proc\n";
+	    exit 3;
+	}
+	@found = grep { /^\d+$/ && &ServerOf($_, $n) } readdir(PROC);
+	closedir(PROC);
+	if (@found != 1) {
+	    print STDERR "$prog: ".(@found ? "more than one Xtightvnc" : "no Xtightvnc").
+		" of yours serves :$n\n";
+	    exit 3;
+	}
+	$pid = $found[0];
+	warn "$prog: no valid ".(defined($dir) ? "$dir/$host:$n.pid" : "pid file (HOME is not set)").
+	    "; found Xtightvnc pid $pid by its display\n";
+    }
+    $caught = 0;
+    if (open(ST, "<", "/proc/$pid/status")) {
+	while (<ST>) {
+	    $caught = hex($1) & 0x800 if (/^SigCgt:\s*[0-9a-fA-F]*([0-9a-fA-F]{4})\s*$/);
+	}
+	close(ST);
+    }
+    unless ($caught) {
+	print STDERR "$prog: Xtightvnc (pid $pid) for :$n cannot reload its relay: ".
+	    "SIGUSR2 would kill it.\nIt predates reloading: restart it once ".
+	    "($prog -kill :$n, then start it again).\n";
+	exit 3;
+    }
+    $log = "/proc/$pid/fd/2";
+    $log = "$dir/$host:$n.log" unless (-f $log || !defined($dir));
+    $from = (-s $log) || 0;
+    unless (kill('USR2', $pid)) {
+	print STDERR "$prog: cannot signal Xtightvnc (pid $pid): $!\n";
+	exit 3;
+    }
+    for (my $t = 0; $t < 100; $t++) {
+	select(undef, undef, undef, 0.1);
+	open(LOG, "<", $log) or next;
+	seek(LOG, $from, 0);
+	while (defined(my $line = <LOG>)) {
+	    last unless ($line =~ /\n$/);       # still being written: read it next time
+	    $from += length($line);
+	    next unless ($line =~ /xpra: (relay reloaded|reload )/);
+	    print $line;
+	    if ($line =~ /xpra: relay reloaded/) { close(LOG); exit 0; }
+	    if ($line =~ /xpra: reload (failed|ignored)/) { close(LOG); exit 1; }
+	}
+	close(LOG);
+    }
+    print STDERR "$prog: SIGUSR2 sent to Xtightvnc (pid $pid); no result in 10 seconds ".
+	"(deferred?): see $log\n";
+    exit 2;
+}
+
+# Is pid an Xtightvnc (or Xvnc) of this user, serving display :n?
+sub ServerOf
+{
+    my ($pid, $n) = @_;
+    my ($comm, $uid, $cmd);
+
+    return 0 unless (kill(0, $pid));
+    open(F, "<", "/proc/$pid/comm") or return 0;
+    $comm = <F>;
+    close(F);
+    return 0 unless (defined($comm));
+    chomp($comm);
+    return 0 unless ($comm eq "Xtightvnc" || $comm eq "Xvnc");
+    open(F, "<", "/proc/$pid/status") or return 0;
+    # not into $_: Reload calls this from grep, where $_ is the entry of /proc
+    while (my $l = <F>) { $uid = $1 if ($l =~ /^Uid:\s+(\d+)/); }
+    close(F);
+    return 0 unless (defined($uid) && $uid == $<);
+    open(F, "<", "/proc/$pid/cmdline") or return 0;
+    { local $/; $cmd = <F>; }
+    close(F);
+    return scalar(grep { $_ eq ":$n" } split(/\0/, defined($cmd) ? $cmd : ""));
 }
 
 

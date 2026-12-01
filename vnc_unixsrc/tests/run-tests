@@ -699,7 +699,7 @@ def test_failed_start(start, ctx):
 
 
 def test_install(start, ctx):
-    """make install, and a session started with the installed tightvncserver script"""
+    """make install, and a session started, and its relay reloaded, with the installed tightvncserver script"""
     need("make", "perl", "xauth", "xclock")
     if os.path.realpath(ctx.xvnc) != os.path.realpath(DEFAULT_XVNC):
         raise Skip("the server under test is not this tree's")
@@ -830,12 +830,27 @@ def test_install(start, ctx):
         c.attach()
         expect(wait_for(lambda: c.pump(0.2) and c.find(cls="XClock"), 8),
                "the session's window did not reach the Xpra client: %r" % list(c.windows.values()))
-        c.close()
         # the installed server loaded the installed relay
         logs = "".join(open(os.path.join(home, ".vnc", f), errors="replace").read()
                        for f in os.listdir(os.path.join(home, ".vnc")) if f.endswith(".log"))
         expect("relay loaded from %s (" % os.path.realpath(relay) in logs,
                "the session's server did not load %s: %s" % (relay, logs[-600:]))
+        # and loads it again when the installed script says so: the client attached is told
+        # "server upgrade", and a new one on the same socket is shown the session's window
+        rl = subprocess.run([os.path.join(bindir, "tightvncserver"), "-reload", ":%d" % n],
+                            env=env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        expect(rl.returncode == 0 and "xpra: relay reloaded from %s (" % os.path.realpath(relay) in rl.stdout,
+               "tightvncserver -reload: status %d: %s" % (rl.returncode, (rl.stdout + rl.stderr)[-600:]))
+        expect(c.pump(5, lambda c: c.closed) and c.disconnected == "server upgrade",
+               "the Xpra client attached at the reload was told %r%s" %
+               (c.disconnected, "" if c.closed else ", and not let go of"))
+        c.close()
+        c = XpraClient(os.path.join(xpra_dir, sock[0]))
+        c.attach()
+        expect(wait_for(lambda: c.pump(0.2) and c.find(cls="XClock"), 8),
+               "after the reload, the session's window did not reach a new Xpra client: %r" %
+               list(c.windows.values()))
+        c.close()
         k = subprocess.run([os.path.join(bindir, "tightvncserver"), "-kill", ":%d" % n],
                            env=env, capture_output=True, text=True, timeout=30)
         started = False
@@ -1129,6 +1144,22 @@ def test_version(start, ctx):
                "tightvncserver %s: %r, not %r (%s)" % (opt, r.stdout, want, r.stderr[-200:]))
 
 
+def script_display():
+    """A display number free as the tightvncserver script sees it: no lock file or socket, and its X
+    and RFB ports unused."""
+    for _ in range(50):
+        n = free_display()
+        try:
+            for port in (6000 + n, 5900 + n):
+                with socket.socket() as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.bind(("0.0.0.0", port))
+            return n
+        except OSError:
+            pass
+    raise AssertionError("no free display number with free ports")
+
+
 def test_vncserver_options(start, ctx):
     """tightvncserver: its help names -xpra; the display may come before or after Xtightvnc's options"""
     need("perl", "xauth")
@@ -1156,20 +1187,6 @@ def test_vncserver_options(start, ctx):
         return subprocess.run(["perl", os.path.join(TOP, "vncserver")] + list(args), env=env,
                               capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
 
-    def display():
-        # free as the script sees it: no lock or socket, and the ports unused
-        for _ in range(50):
-            n = free_display()
-            try:
-                for port in (6000 + n, 5900 + n):
-                    with socket.socket() as s:
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                        s.bind(("0.0.0.0", port))
-                return n
-            except OSError:
-                pass
-        raise AssertionError("no free display number with free ports")
-
     try:
         os.mkdir(os.path.join(home, ".vnc"), 0o700)
         with open(os.path.join(home, ".vnc", "passwd"), "wb") as f:
@@ -1190,7 +1207,7 @@ def test_vncserver_options(start, ctx):
             expect(what in said, "tightvncserver -h does not say %r: %s" % (what, r.stderr[-900:]))
 
         for order in (["-xpra", ":N"], [":N", "-xpra"], ["-geometry", "800x600", "-xpra", ":N", "-localhost"]):
-            n = display()
+            n = script_display()
             args = [":%d" % n if a == ":N" else a for a in order]
             what = "tightvncserver " + " ".join(args)
             r = run(*args)
@@ -1205,12 +1222,162 @@ def test_vncserver_options(start, ctx):
                 expect(opt in got, "%s ran Xtightvnc with %s" % (what, got))
             expect(":%d\n" % n in r.stderr, "%s says: %s" % (what, r.stderr[-300:]))
 
-        n, m = display(), display()
+        n, m = script_display(), script_display()
         r = run(":%d" % n, "-xpra", ":%d" % m)
         expect(r.returncode != 0 and "more than one display" in r.stderr,
                "two displays: %s" % (r.stdout + r.stderr)[-300:])
         expect(not os.path.exists(args_file), "two displays, and Xtightvnc was run")
     finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_vncserver_reload(start, ctx):
+    """tightvncserver -reload: signals the user's Xtightvnc of the display, if SIGUSR2 does not kill it"""
+    need("perl", "xauth")
+    perl = shutil.which("perl")
+    # The tree's script, with a stand-in for Xtightvnc on the PATH, started through the script so that
+    # its pid file and log are there.  A stand-in runs until it is stopped, as a server does.  On
+    # SIGUSR2 "good" says what a server that reloaded says, "bad" what one that could not says, and
+    # "old", from before reloading, has no handler: the signal would kill it.
+    says = {"good": "xpra: relay reloaded from /x (test)", "bad": "xpra: reload failed: test", "old": None}
+    bindir = os.path.join(ctx.dir, "bin")
+    os.mkdir(bindir)
+    passwd = os.path.join(TOP, "vncpasswd", "vncpasswd")
+    if not os.access(passwd, os.X_OK):
+        raise Skip("vncpasswd is not built (make server builds it)")
+    os.symlink(passwd, os.path.join(bindir, "tightvncpasswd"))
+    # what starting a server needs and -reload does not: Xtightvnc and xauth on the PATH, and USER.
+    # So a PATH of everything the PATH has but those two (the script still runs build-id, which
+    # needs dirname and the like).
+    nobin = os.path.join(ctx.dir, "nobin")
+    os.mkdir(nobin)
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        try:
+            names = os.listdir(d) if os.path.isabs(d) else []
+        except OSError:
+            continue
+        for name in names:
+            p = os.path.join(d, name)
+            if name not in ("Xtightvnc", "xauth") and not os.path.lexists(os.path.join(nobin, name)) and \
+                    os.path.isfile(p) and os.access(p, os.X_OK):
+                os.symlink(p, os.path.join(nobin, name))
+    expect(shutil.which("dirname", path=nobin) and not shutil.which("xauth", path=nobin),
+           "the PATH without Xtightvnc and xauth: %s" % sorted(os.listdir(nobin))[:20])
+    home = tempfile.mkdtemp(prefix="tvnc-")     # under /tmp: the session runs ~/.vncstartup
+    env = dict(os.environ, HOME=home, PATH=bindir + os.pathsep + os.environ.get("PATH", ""),
+               XAUTHORITY=os.path.join(home, ".Xauthority"))
+    env.pop("DISPLAY", None)
+    bare = dict(env, PATH=nobin)
+    bare.pop("USER", None)
+    host = os.uname().nodename
+    started, sleeper = [], None
+
+    def run(*args, env=env):
+        return subprocess.run([perl, os.path.join(TOP, "vncserver")] + list(args), env=env,
+                              capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+
+    def pid_file(n):
+        return os.path.join(home, ".vnc", "%s:%d.pid" % (host, n))
+
+    def runs(pid, comm=None):
+        """Is the process there, not a zombie (and named comm)?"""
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                head, _, tail = f.read().rpartition(")")
+        except OSError:
+            return False
+        return tail.split()[0] != "Z" and (comm is None or head.partition("(")[2] == comm)
+
+    def serve(kind):
+        """The stand-in of this kind, started by the script on a display of its own: (n, pid)."""
+        script = os.path.join(bindir, "Xtightvnc")
+        # a new file each time: the shell running the last one may read it still
+        with open(script + ".new", "w") as f:
+            f.write("#!/bin/sh\n" + ("trap 'echo \"%s\" >&2' USR2\n" % says[kind] if says[kind] else "") +
+                    "i=0\nwhile [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n")
+        os.chmod(f.name, 0o755)
+        os.rename(f.name, script)
+        n = script_display()
+        r = run(":%d" % n)
+        expect(r.returncode == 0, "tightvncserver :%d (%s): %s" % (n, kind, (r.stdout + r.stderr)[-500:]))
+        with open(pid_file(n)) as f:
+            pid = int(f.read())
+        started.append(pid)
+        expect(runs(pid, "Xtightvnc"), "the %s stand-in, pid %d, is not running" % (kind, pid))
+        return n, pid
+
+    def said(r):
+        return "status %d: %s" % (r.returncode, (r.stdout + r.stderr)[-400:])
+
+    try:
+        os.mkdir(os.path.join(home, ".vnc"), 0o700)
+        with open(os.path.join(home, ".vnc", "passwd"), "wb") as f:
+            f.write(b"\x01" * 8)
+        os.chmod(f.name, 0o600)
+        with open(os.path.join(home, ".vncstartup"), "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(f.name, 0o755)
+
+        r = run("-h")
+        expect("-reload :<DISPLAY#>" in r.stderr and "load that desktop's Xpra relay again" in
+               " ".join(r.stderr.split()), "tightvncserver -h does not name -reload: %s" % r.stderr[-900:])
+        for args in (["-reload"], ["-reload", ":1", ":2"]):
+            r = run(*args)
+            expect(r.returncode == 3 and "Usage: vncserver -reload :<DISPLAY#>" in r.stderr,
+                   "tightvncserver %s: %s" % (" ".join(args), said(r)))
+
+        # a server that reloads: its line, status 0
+        n, pid = serve("good")
+        line = says["good"] + "\n"
+        r = run("-reload", ":%d" % n)
+        expect(r.returncode == 0 and line in r.stdout, "-reload, a server that reloads: %s" % said(r))
+        # with no pid file, or one naming another program (which is not signalled): found by its display
+        found = "found Xtightvnc pid %d by its display" % pid
+        os.unlink(pid_file(n))
+        r = run("-reload", ":%d" % n)
+        expect(r.returncode == 0 and line in r.stdout and found in r.stderr, "-reload with no pid file: %s" % said(r))
+        sleeper = subprocess.Popen(["sleep", "30"])
+        with open(pid_file(n), "w") as f:
+            f.write("%d\n" % sleeper.pid)
+        r = run("-reload", ":%d" % n)
+        expect(r.returncode == 0 and line in r.stdout and found in r.stderr,
+               "-reload with a pid file naming sleep: %s" % said(r))
+        time.sleep(0.2)
+        expect(sleeper.poll() is None, "the sleep the pid file named was signalled: status %r" % sleeper.returncode)
+        # neither Xtightvnc nor xauth on the PATH, and no USER: not stopped by what starting a server needs
+        with open(pid_file(n), "w") as f:
+            f.write("%d\n" % pid)
+        r = run("-reload", ":%d" % n, env=bare)
+        expect(r.returncode == 0 and line in r.stdout,
+               "-reload with neither Xtightvnc nor xauth on the PATH, and no USER: %s" % said(r))
+
+        # a server that could not: its line, status 1
+        n2, _ = serve("bad")
+        r = run("-reload", ":%d" % n2)
+        expect(r.returncode == 1 and says["bad"] + "\n" in r.stdout, "-reload, a server that could not: %s" % said(r))
+
+        # a server from before reloading, which SIGUSR2 would kill: not signalled, status 3
+        n3, pid3 = serve("old")
+        r = run("-reload", ":%d" % n3)
+        expect(r.returncode == 3 and "SIGUSR2 would kill it" in r.stderr,
+               "-reload, a server from before reloading: %s" % said(r))
+        time.sleep(0.3)
+        expect(runs(pid3, "Xtightvnc"), "-reload killed the server from before reloading")
+
+        # no server: the good one stopped, its pid file left behind; status 3, not 2, with that PATH too
+        os.kill(pid, signal.SIGTERM)
+        expect(wait_for(lambda: not runs(pid, "Xtightvnc"), 5), "the stand-in did not stop")
+        for what, e in (("", env), (", with neither Xtightvnc nor xauth on the PATH", bare)):
+            r = run("-reload", ":%d" % n, env=e)
+            expect(r.returncode == 3 and "no Xtightvnc of yours serves :%d" % n in r.stderr,
+                   "-reload with no server%s: %s" % (what, said(r)))
+    finally:
+        for p in started:
+            if runs(p, "Xtightvnc"):
+                os.kill(p, signal.SIGTERM)
+        if sleeper:
+            sleeper.kill()
+            sleeper.wait()
         shutil.rmtree(home, ignore_errors=True)
 
 

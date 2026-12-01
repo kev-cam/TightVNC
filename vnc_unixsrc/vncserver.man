@@ -23,6 +23,8 @@ vncserver \- a wrapper to launch an X server for VNC.
 .TP
 \fBvncserver\fR [\| \-clean \|] \-kill :\fIdisplay\fR
 .TP
+\fBvncserver\fR \-reload :\fIdisplay\fR
+.TP
 \fBvncserver\fR \-help
 .TP
 \fBvncserver\fR \-version
@@ -66,6 +68,17 @@ This option can be used in conjunction with
 .TP
 \fB\-kill\fR \fB:\fR\fIdisplay\fR
 Stops the session running on the specified display.
+.TP
+\fB\-reload\fR \fB:\fR\fIdisplay\fR
+Makes the \fBXvnc\fR of that display load its Xpra relay again (after
+\fBmake install\fR), without restarting it: its programs keep running,
+and Xpra viewers reconnect.  It checks first that the process is the
+user's \fBXvnc\fR of that display and that it handles SIGUSR2 (an older
+one would die of it), then prints the server's answer.  It needs neither
+Xtightvnc nor xauth on the PATH.
+.br
+Exit status: 0 reloaded, 1 the server could not (its reason is printed),
+2 no answer within 10 seconds, 3 not signalled.
 .TP
 \fB\-nevershared\fR
 Never allow shared desktops.
@@ -112,6 +125,9 @@ ssh://\fR\fIhost\fR\fB/1\fR from another.
 .TP
 \fBvncserver\fR \fI\-kill :1\fR
 Shuts down \fBXvnc\fR server on display :1.
+.TP
+\fBvncserver\fR \fI\-reload :1\fR
+Loads the newly installed Xpra relay into the server on display :1.
 .SH FILES
 .TP
 /etc/tightvncserver.conf
