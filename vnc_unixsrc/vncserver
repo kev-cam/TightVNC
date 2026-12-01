@@ -753,14 +753,16 @@ sub Kill
 #
 # Reload: make the Xtightvnc of a display load its Xpra relay again
 # (SIGUSR2), once it is known to be ours and not to die of the signal.
-# Exit status: 0 reloaded, 1 the server says it could not, 2 no answer in
-# time, 3 not signalled.  Called before SanityCheck: it needs no Xtightvnc,
-# xauth or USER, and HOME only for the pid file.
+# Exit status: 0 reloaded, 1 the server says it could not, 2 no answer
+# read (none in time, the server exited, or its standard error is not a
+# file), 3 not signalled.  Called before SanityCheck: it needs no
+# Xtightvnc, xauth or USER, and HOME only for the configuration files and
+# the pid file.
 #
 
 sub Reload
 {
-    my ($arg, $host, $dir, $n, $pid, @found, $caught, $log, $from);
+    my ($arg, $host, $n, $pid, @found, $caught, $err, $log, $why, $from, $gone);
 
     unless (@ARGV == 2 && $ARGV[0] eq "-reload") {
 	print STDERR "Usage: $prog -reload :<DISPLAY#>\n";
@@ -769,7 +771,24 @@ sub Reload
     $arg = $ARGV[1];
     require POSIX;
     $host = (POSIX::uname())[1];
-    $dir = defined($ENV{HOME}) ? "$ENV{HOME}/.vnc" : undef;
+
+    # The pid file is in $vncUserDir, where starting the session put it and
+    # where -kill looks: the configuration files may set it (those in HOME
+    # only when HOME is set), read in the same order as there.
+    $vncUserDir = defined($ENV{HOME}) ? "$ENV{HOME}/.vnc" : undef;
+    $configFile = "/etc/tightvncserver.conf";
+    ReadConfiguration();
+    if (defined($ENV{HOME})) {
+	$configFile = "$ENV{HOME}/.vnc/tightvncserver.conf";
+	ReadConfiguration();
+    }
+    $Config_file = "/etc/vnc.conf";
+    &ReadConfigFile();
+    if (defined($ENV{HOME})) {
+	$Config_file = "$ENV{HOME}/.vncrc";
+	&ReadConfigFile();
+    }
+
     $arg =~ s/(:\d+)\.\d+$/$1/;
     if ($arg =~ /^:(\d+)$/) {
 	$n = $1;
@@ -780,7 +799,7 @@ sub Reload
 	    "Use -reload :<number> instead\n\n";
 	exit 3;
     }
-    if (defined($dir) && open(PID, "<", "$dir/$host:$n.pid")) {
+    if (defined($vncUserDir) && open(PID, "<", "$vncUserDir/$host:$n.pid")) {
 	$pid = <PID>;
 	close(PID);
 	$pid =~ s/\s+$// if (defined($pid));
@@ -799,7 +818,8 @@ sub Reload
 	    exit 3;
 	}
 	$pid = $found[0];
-	warn "$prog: no valid ".(defined($dir) ? "$dir/$host:$n.pid" : "pid file (HOME is not set)").
+	warn "$prog: no valid ".
+	    (defined($vncUserDir) ? "$vncUserDir/$host:$n.pid" : "pid file (HOME is not set)").
 	    "; found Xtightvnc pid $pid by its display\n";
     }
     $caught = 0;
@@ -815,16 +835,38 @@ sub Reload
 	    "($prog -kill :$n, then start it again).\n";
 	exit 3;
     }
-    $log = "/proc/$pid/fd/2";
-    $log = "$dir/$host:$n.log" unless (-f $log || !defined($dir));
-    $from = (-s $log) || 0;
+    # The answer is read from the server's standard error, through a handle
+    # opened before the signal and kept open: what the server writes there
+    # can still be read after it has gone.  Only a file is opened: a pipe or
+    # a terminal would be read from, the read waiting for good and taking
+    # what is meant for whoever reads it.  (Such a server writes nothing to
+    # the session's log in $vncUserDir either: that is no place to look.)
+    $err = "/proc/$pid/fd/2";
+    ($log = readlink($err) || $err) =~ s/ \(deleted\)$//;
+    if (!stat($err)) {
+	$why = "which cannot be read ($!)";
+    } elsif (!-f _) {
+	$why = "which is not a file";
+    } elsif (!sysopen(LOG, $err, POSIX::O_RDONLY() | POSIX::O_NONBLOCK() | POSIX::O_NOCTTY())) {
+	$why = "which cannot be read ($!)";
+    } else {
+	$from = (-s LOG) || 0;
+    }
     unless (kill('USR2', $pid)) {
 	print STDERR "$prog: cannot signal Xtightvnc (pid $pid): $!\n";
 	exit 3;
     }
+    if (defined($why)) {
+	print STDERR "$prog: SIGUSR2 sent to Xtightvnc (pid $pid); its answer goes to its ".
+	    "standard error ($log), $why: look there\n";
+	exit 2;
+    }
     for (my $t = 0; $t < 100; $t++) {
 	select(undef, undef, undef, 0.1);
-	open(LOG, "<", $log) or next;
+	# Looked at before the read: if it has gone (or is a zombie, whose
+	# command line is empty, so no server of :n either), the read gets
+	# all it wrote, and there is nothing more to wait for.
+	$gone = !&ServerOf($pid, $n);
 	seek(LOG, $from, 0);
 	while (defined(my $line = <LOG>)) {
 	    last unless ($line =~ /\n$/);       # still being written: read it next time
@@ -834,7 +876,10 @@ sub Reload
 	    if ($line =~ /xpra: relay reloaded/) { close(LOG); exit 0; }
 	    if ($line =~ /xpra: reload (failed|ignored)/) { close(LOG); exit 1; }
 	}
-	close(LOG);
+	if ($gone) {
+	    print STDERR "$prog: Xtightvnc (pid $pid) for :$n exited during the reload: see $log\n";
+	    exit 2;
+	}
     }
     print STDERR "$prog: SIGUSR2 sent to Xtightvnc (pid $pid); no result in 10 seconds ".
 	"(deferred?): see $log\n";

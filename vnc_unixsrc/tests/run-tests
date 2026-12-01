@@ -1402,7 +1402,7 @@ def test_vncserver_options(start, ctx):
         raise Skip("vncpasswd is not built (make server builds it)")
     os.symlink(passwd, os.path.join(bindir, "tightvncpasswd"))
     args_file = os.path.join(ctx.dir, "xvnc-args")
-    home = tempfile.mkdtemp(prefix="tvnc-")     # under /tmp: the session runs ~/.vncstartup
+    home = tempfile.mkdtemp(prefix="tvnc-")
     env = dict(os.environ, HOME=home, PATH=bindir + os.pathsep + os.environ.get("PATH", ""),
                XAUTHORITY=os.path.join(home, ".Xauthority"), XVNC_ARGS=args_file)
     env.pop("DISPLAY", None)
@@ -1418,9 +1418,13 @@ def test_vncserver_options(start, ctx):
         with open(os.path.join(home, ".vnc", "passwd"), "wb") as f:
             f.write(b"\x01" * 8)
         os.chmod(f.name, 0o600)
-        with open(os.path.join(home, ".vncstartup"), "w") as f:
-            f.write("#!/bin/sh\n")
-        os.chmod(f.name, 0o755)
+        # What the session runs.  The script looks for ~/.vnc/xstartup, or for ~/.vncstartup when the
+        # home directory is under /tmp (as it is unless TMPDIR says otherwise), and failing that writes
+        # one that starts the machine's whole desktop session: both are provided.
+        for startup in (os.path.join(home, ".vnc", "xstartup"), os.path.join(home, ".vncstartup")):
+            with open(startup, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(startup, 0o755)
 
         r = run("-h")
         for opt in ("-xpra", "-xprasocket", "-xpraport"):
@@ -1438,6 +1442,7 @@ def test_vncserver_options(start, ctx):
             what = "tightvncserver " + " ".join(args)
             r = run(*args)
             expect(r.returncode == 0, "%s: %s" % (what, (r.stdout + r.stderr)[-500:]))
+            expect("Creating default startup script" not in r.stderr, "%s: %s" % (what, r.stderr[-500:]))
             expect(wait_for(lambda: os.path.exists(args_file), 5), what + ": Xtightvnc was not run")
             got = open(args_file).read().split()
             displays = [a for a in got if a.startswith(":") and a[1:].isdigit()]
@@ -1463,9 +1468,21 @@ def test_vncserver_reload(start, ctx):
     perl = shutil.which("perl")
     # The tree's script, with a stand-in for Xtightvnc on the PATH, started through the script so that
     # its pid file and log are there.  A stand-in runs until it is stopped, as a server does.  On
-    # SIGUSR2 "good" says what a server that reloaded says, "bad" what one that could not says, and
-    # "old", from before reloading, has no handler: the signal would kill it.
-    says = {"good": "xpra: relay reloaded from /x (test)", "bad": "xpra: reload failed: test", "old": None}
+    # SIGUSR2 "good" says what a server that reloaded says, "bad" what one that could not says,
+    # "ignored" what one started without -xpra says, "alternating" the first and then the second, and
+    # "silent" nothing (as a server whose reload waits for a grab to end); "dying" says the reload
+    # began and exits, as a relay that crashed the server would have it; "old", from before
+    # reloading, has no handler: the signal would kill it.
+    good, bad = "xpra: relay reloaded from /x (test)", "xpra: reload failed: test"
+    ignored = "xpra: reload ignored: this server was started without -xpra"
+    requested = "xpra: reload requested (SIGUSR2)"
+
+    def echo(line):
+        return 'echo "%s" >&2' % line
+
+    traps = {"good": echo(good), "bad": echo(bad), "ignored": echo(ignored),
+             "alternating": "k=$((k + 1)); if [ $k = 1 ]; then %s; else %s; fi" % (echo(good), echo(bad)),
+             "silent": ":", "dying": echo(requested) + "; exit 1", "old": None}
     bindir = os.path.join(ctx.dir, "bin")
     os.mkdir(bindir)
     passwd = os.path.join(TOP, "vncpasswd", "vncpasswd")
@@ -1489,21 +1506,25 @@ def test_vncserver_reload(start, ctx):
                 os.symlink(p, os.path.join(nobin, name))
     expect(shutil.which("dirname", path=nobin) and not shutil.which("xauth", path=nobin),
            "the PATH without Xtightvnc and xauth: %s" % sorted(os.listdir(nobin))[:20])
-    home = tempfile.mkdtemp(prefix="tvnc-")     # under /tmp: the session runs ~/.vncstartup
+    home = tempfile.mkdtemp(prefix="tvnc-")
     env = dict(os.environ, HOME=home, PATH=bindir + os.pathsep + os.environ.get("PATH", ""),
                XAUTHORITY=os.path.join(home, ".Xauthority"))
     env.pop("DISPLAY", None)
     bare = dict(env, PATH=nobin)
     bare.pop("USER", None)
     host = os.uname().nodename
-    started, sleeper = [], None
+    started, used, sleeper, piped = [], set(), None, None
 
-    def run(*args, env=env):
+    def run(*args, env=env, timeout=30):
         return subprocess.run([perl, os.path.join(TOP, "vncserver")] + list(args), env=env,
-                              capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+                              capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
-    def pid_file(n):
-        return os.path.join(home, ".vnc", "%s:%d.pid" % (host, n))
+    def pid_file(n, d=None):
+        return os.path.join(d or os.path.join(home, ".vnc"), "%s:%d.pid" % (host, n))
+
+    def log_file(n):
+        """A stand-in's log, as the kernel names the file its standard error is."""
+        return os.path.realpath(os.path.join(home, ".vnc", "%s:%d.log" % (host, n)))
 
     def runs(pid, comm=None):
         """Is the process there, not a zombie (and named comm)?"""
@@ -1514,23 +1535,54 @@ def test_vncserver_reload(start, ctx):
             return False
         return tail.split()[0] != "Z" and (comm is None or head.partition("(")[2] == comm)
 
-    def serve(kind):
-        """The stand-in of this kind, started by the script on a display of its own: (n, pid)."""
-        script = os.path.join(bindir, "Xtightvnc")
-        # a new file each time: the shell running the last one may read it still
-        with open(script + ".new", "w") as f:
-            f.write("#!/bin/sh\n" + ("trap 'echo \"%s\" >&2' USR2\n" % says[kind] if says[kind] else "") +
+    def caught(pid):
+        """Does the process catch SIGUSR2, as /proc/PID/status says (where -reload looks)?"""
+        try:
+            with open("/proc/%d/status" % pid) as f:
+                return any(s.startswith("SigCgt:") and int(s.split()[1], 16) & 0x800 for s in f)
+        except OSError:
+            return False
+
+    def display():
+        """A display free as the script sees it, and none of this test's stand-ins' (which use no port
+        and make no socket, so that the script would start another on it)."""
+        while True:
+            n = script_display()
+            if n not in used:
+                used.add(n)
+                return n
+
+    def stand_in(kind, path):
+        """The stand-in of this kind, written at path: a new file each time, since the shell running
+        the last one may read it still."""
+        with open(path + ".new", "w") as f:
+            f.write("#!/bin/sh\nk=0\n" + ("trap '%s' USR2\n" % traps[kind] if traps[kind] else "") +
                     "i=0\nwhile [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n")
         os.chmod(f.name, 0o755)
-        os.rename(f.name, script)
-        n = script_display()
+        os.rename(f.name, path)
+        return path
+
+    def serve(kind, d=None):
+        """The stand-in of this kind, started by the script on a display of its own (its pid file in d,
+        if not ~/.vnc): (n, pid)."""
+        stand_in(kind, os.path.join(bindir, "Xtightvnc"))
+        n = display()
         r = run(":%d" % n)
         expect(r.returncode == 0, "tightvncserver :%d (%s): %s" % (n, kind, (r.stdout + r.stderr)[-500:]))
-        with open(pid_file(n)) as f:
+        # had it not found the session's startup, the script would have written one that runs the
+        # machine's whole desktop session, and run it
+        expect("Creating default startup script" not in r.stderr,
+               "tightvncserver :%d (%s): %s" % (n, kind, r.stderr[-500:]))
+        with open(pid_file(n, d)) as f:
             pid = int(f.read())
         started.append(pid)
         expect(runs(pid, "Xtightvnc"), "the %s stand-in, pid %d, is not running" % (kind, pid))
         return n, pid
+
+    def startup(path):
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(path, 0o755)
 
     def said(r):
         return "status %d: %s" % (r.returncode, (r.stdout + r.stderr)[-400:])
@@ -1540,9 +1592,10 @@ def test_vncserver_reload(start, ctx):
         with open(os.path.join(home, ".vnc", "passwd"), "wb") as f:
             f.write(b"\x01" * 8)
         os.chmod(f.name, 0o600)
-        with open(os.path.join(home, ".vncstartup"), "w") as f:
-            f.write("#!/bin/sh\n")
-        os.chmod(f.name, 0o755)
+        # What the session runs.  The script looks for ~/.vnc/xstartup, or for ~/.vncstartup when the
+        # home directory is under /tmp (as it is unless TMPDIR says otherwise): both are provided.
+        for path in (os.path.join(home, ".vnc", "xstartup"), os.path.join(home, ".vncstartup")):
+            startup(path)
 
         r = run("-h")
         expect("-reload :<DISPLAY#>" in r.stderr and "load that desktop's Xpra relay again" in
@@ -1554,7 +1607,7 @@ def test_vncserver_reload(start, ctx):
 
         # a server that reloads: its line, status 0
         n, pid = serve("good")
-        line = says["good"] + "\n"
+        line = good + "\n"
         r = run("-reload", ":%d" % n)
         expect(r.returncode == 0 and line in r.stdout, "-reload, a server that reloads: %s" % said(r))
         # with no pid file, or one naming another program (which is not signalled): found by its display
@@ -1577,10 +1630,12 @@ def test_vncserver_reload(start, ctx):
         expect(r.returncode == 0 and line in r.stdout,
                "-reload with neither Xtightvnc nor xauth on the PATH, and no USER: %s" % said(r))
 
-        # a server that could not: its line, status 1
-        n2, _ = serve("bad")
-        r = run("-reload", ":%d" % n2)
-        expect(r.returncode == 1 and says["bad"] + "\n" in r.stdout, "-reload, a server that could not: %s" % said(r))
+        # a server that could not, and one started without -xpra: its line, status 1
+        for kind, what in (("bad", "a server that could not"), ("ignored", "a server without -xpra")):
+            n2, _ = serve(kind)
+            r = run("-reload", ":%d" % n2)
+            expect(r.returncode == 1 and (bad if kind == "bad" else ignored) + "\n" in r.stdout,
+                   "-reload, %s: %s" % (what, said(r)))
 
         # a server from before reloading, which SIGUSR2 would kill: not signalled, status 3
         n3, pid3 = serve("old")
@@ -1589,6 +1644,87 @@ def test_vncserver_reload(start, ctx):
                "-reload, a server from before reloading: %s" % said(r))
         time.sleep(0.3)
         expect(runs(pid3, "Xtightvnc"), "-reload killed the server from before reloading")
+
+        # a server that reloads, then cannot: each -reload reads only what came after its own signal,
+        # not the answer to the one before
+        n4, _ = serve("alternating")
+        r = run("-reload", ":%d" % n4)
+        expect(r.returncode == 0 and good + "\n" in r.stdout, "-reload, the first of two: %s" % said(r))
+        r = run("-reload", ":%d" % n4)
+        expect(r.returncode == 1 and bad + "\n" in r.stdout and good not in r.stdout,
+               "-reload, the second of two, which the server could not do: %s" % said(r))
+
+        # a server that dies of the reload: what it said, then status 2 at once, naming its log (not
+        # its /proc entry, which went with it)
+        n5, pid5 = serve("dying")
+        t0 = time.monotonic()
+        r = run("-reload", ":%d" % n5)
+        took = time.monotonic() - t0
+        died = "Xtightvnc (pid %d) for :%d exited during the reload: see %s\n" % (pid5, n5, log_file(n5))
+        expect(r.returncode == 2 and requested + "\n" in r.stdout and died in r.stderr and took < 2,
+               "-reload, a server that dies of it, after %.1f s: %s" % (took, said(r)))
+
+        # a server that does not answer: status 2 after 10 s, naming its log
+        n6, _ = serve("silent")
+        t0 = time.monotonic()
+        r = run("-reload", ":%d" % n6)
+        took = time.monotonic() - t0
+        expect(r.returncode == 2 and took > 9 and
+               "no result in 10 seconds (deferred?): see %s\n" % log_file(n6) in r.stderr,
+               "-reload, a server that does not answer, after %.1f s: %s" % (took, said(r)))
+
+        # A server whose standard error is a pipe, started without the script (by runit or systemd,
+        # say, or from a terminal): -reload must not read the pipe, which would wait for good and take
+        # what is meant for its reader, nor wait out 10 s for a log the server never writes.  With
+        # HOME unset (found in /proc) and set (found by its pid file): status 2 at once, saying where
+        # the answer goes, and the pipe's reader gets both answers.
+        os.mkdir(os.path.join(ctx.dir, "piped"))
+        n7 = display()
+        piped = subprocess.Popen([stand_in("good", os.path.join(ctx.dir, "piped", "Xtightvnc")), ":%d" % n7],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        expect(wait_for(lambda: caught(piped.pid), 5), "the stand-in whose stderr is a pipe does not catch SIGUSR2")
+        with open(pid_file(n7), "w") as f:
+            f.write("%d\n" % piped.pid)
+        heard = []
+
+        def answers():
+            try:
+                heard.append(os.read(piped.stderr.fileno(), 4096))
+            except BlockingIOError:
+                pass
+            return b"".join(heard).count(line.encode())
+
+        os.set_blocking(piped.stderr.fileno(), False)
+        nohome = dict(env)
+        del nohome["HOME"]
+        for k, (what, e) in enumerate((("HOME unset", nohome), ("HOME set", env)), 1):
+            t0 = time.monotonic()
+            try:
+                r = run("-reload", ":%d" % n7, env=e, timeout=10)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("-reload of a server whose stderr is a pipe, %s: still running after 10 s" % what)
+            took = time.monotonic() - t0
+            expect(r.returncode == 2 and took < 2 and "its answer goes to its standard error (pipe:[" in r.stderr and
+                   "which is not a file: look there" in r.stderr,
+                   "-reload of a server whose stderr is a pipe, %s, after %.1f s: %s" % (what, took, said(r)))
+            # (and the answer, there before the next signal: two in a row would be one for the shell)
+            expect(wait_for(lambda: answers() >= k, 5),
+                   "-reload of a server whose stderr is a pipe, %s: its reader got %r" % (what, b"".join(heard)))
+
+        # $vncUserDir set in ~/.vnc/tightvncserver.conf: the pid file is looked for there, where the
+        # script put it (and where -kill looks), and the server not found by its display instead
+        users = os.path.join(home, "vnc-dir")
+        os.mkdir(users)
+        os.chmod(users, 0o700)              # the script's rule for one under /tmp
+        startup(os.path.join(users, "xstartup"))
+        conf = os.path.join(home, ".vnc", "tightvncserver.conf")
+        with open(conf, "w") as f:
+            f.write("$vncUserDir = '%s';\n" % users)
+        n8, _ = serve("good", users)
+        r = run("-reload", ":%d" % n8)
+        expect(r.returncode == 0 and line in r.stdout and "by its display" not in r.stderr,
+               "-reload with $vncUserDir set: %s" % said(r))
+        os.unlink(conf)
 
         # no server: the good one stopped, its pid file left behind; status 3, not 2, with that PATH too
         os.kill(pid, signal.SIGTERM)
@@ -1601,9 +1737,12 @@ def test_vncserver_reload(start, ctx):
         for p in started:
             if runs(p, "Xtightvnc"):
                 os.kill(p, signal.SIGTERM)
-        if sleeper:
-            sleeper.kill()
-            sleeper.wait()
+        for p in (sleeper, piped):
+            if p:
+                p.kill()
+                p.wait()
+        if piped:
+            piped.stderr.close()
         shutil.rmtree(home, ignore_errors=True)
 
 

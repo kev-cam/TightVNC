@@ -74,11 +74,13 @@ Makes the \fBXvnc\fR of that display load its Xpra relay again (after
 \fBmake install\fR), without restarting it: its programs keep running,
 and Xpra viewers reconnect.  It checks first that the process is the
 user's \fBXvnc\fR of that display and that it handles SIGUSR2 (an older
-one would die of it), then prints the server's answer.  It needs neither
-Xtightvnc nor xauth on the PATH.
+one would die of it), then prints the server's answer, which it reads from
+the server's standard error (the session's log, for a server this script
+started).  It needs neither Xtightvnc nor xauth on the PATH.
 .br
 Exit status: 0 reloaded, 1 the server could not (its reason is printed),
-2 no answer within 10 seconds, 3 not signalled.
+2 no answer read: none within 10 seconds, the server exited, or its
+standard error is not a file (the answer goes there), 3 not signalled.
 .TP
 \fB\-nevershared\fR
 Never allow shared desktops.
