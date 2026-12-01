@@ -1,3 +1,5 @@
+# see ../Makefile: the same flags when make is run in this directory
+CFLAGS ?= -O2 -g -std=gnu90
 SRCS = vncauth.c d3des.c
 OBJS = $(SRCS:.c=.o)
 INCS = -I. -I../include

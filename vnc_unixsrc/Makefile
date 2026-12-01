@@ -98,8 +98,13 @@ list_defines:
 
 vncviewer vncpasswd Xvnc: libvncauth
 
+# What each directory is asked for: "clean" for make clean, else "all".
+# Passing on the goal itself would ask libvncauth for a "vncviewer" when
+# the goal is "make vncviewer", and stop there.
+SUBGOAL = $(if $(filter clean,$(MAKECMDGOALS)),clean,all)
+
 libvncauth vncpasswd:
-	$(MAKE) -C $@ $(MAKECMDGOALS)
+	$(MAKE) -C $@ $(SUBGOAL)
 
 # Nothing of the X server can be built without zlib and libjpeg: better
 # said here than by the compiler, four hundred files in.  A rule of its
@@ -116,7 +121,7 @@ server-headers:
 	fi
 
 Xvnc: server-headers
-	$(MAKE) -C $@ $(MAKECMDGOALS)
+	$(MAKE) -C $@ $(SUBGOAL)
 
 # The viewer wants the X toolkit (Xt, Xaw, Xmu) and vncconnect wants Xlib.
 # The X server wants neither, and a machine that is only to run the server
@@ -124,7 +129,7 @@ Xvnc: server-headers
 # what it left out, instead of stopping at the viewer.
 vncviewer:
 	@if [ "$(MAKECMDGOALS)" != all ] || $(HAVE) $(VIEWER_HEADERS); then \
-	    $(MAKE) -C $@ $(MAKECMDGOALS); \
+	    $(MAKE) -C $@ $(SUBGOAL); \
 	else \
 	    echo "*** vncviewer is not built: the compiler does not find the X toolkit headers"; \
 	    echo "*** (libxaw7-dev libxmu-dev libxt-dev libxext-dev libjpeg-dev zlib1g-dev)."; \
@@ -133,7 +138,7 @@ vncviewer:
 
 vncconnect:
 	@if [ "$(MAKECMDGOALS)" != all ] || $(HAVE) $(CONNECT_HEADERS); then \
-	    $(MAKE) -C $@ $(MAKECMDGOALS); \
+	    $(MAKE) -C $@ $(SUBGOAL); \
 	else \
 	    echo "*** vncconnect is not built: the compiler does not find X11/Xlib.h (libx11-dev)."; \
 	fi

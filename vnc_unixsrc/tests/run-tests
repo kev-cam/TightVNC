@@ -701,6 +701,66 @@ def git_head():
                           capture_output=True, text=True).stdout.strip()
 
 
+CLIENT_DIRS = ["libvncauth", "vncpasswd", "vncconnect", "vncviewer"]
+
+
+def make_env():
+    """The environment for a make a test runs: no CFLAGS of the caller's,
+    nothing from a make this suite itself may be running under."""
+    env = dict(os.environ)
+    for k in ("CFLAGS", "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEFILES", "MAKEOVERRIDES"):
+        env.pop(k, None)
+    return env
+
+
+def test_make_goals(start, ctx):
+    """make vncviewer works from the top, and make run in a program's own directory compiles with the tree's flags"""
+    need("make")
+    r = subprocess.run(["make", "-n", "vncviewer"], cwd=TOP, env=make_env(), capture_output=True, text=True,
+                       timeout=120)
+    out = r.stdout + r.stderr
+    expect(r.returncode == 0 and "-C libvncauth all" in out,
+           "make -n vncviewer (exit %d) does not make libvncauth's all: %s" % (r.returncode, out.strip()[-500:]))
+    for d in CLIENT_DIRS:
+        r = subprocess.run(["make", "-n", "-B"], cwd=os.path.join(TOP, d), env=make_env(), capture_output=True,
+                           text=True, timeout=120)
+        cc = [line for line in r.stdout.splitlines() if " -c " in line]
+        expect(r.returncode == 0 and cc and all("-std=gnu90" in line for line in cc),
+               "make -n -B in %s (exit %d) compiles without -std=gnu90: %s" % (
+                   d, r.returncode, (cc[:1] or [r.stderr.strip()[-300:]])[0]))
+
+
+def test_programs_modern_c(start, ctx):
+    """the viewer, vncpasswd, vncconnect and libvncauth compile in the compiler's own C, not only in C90"""
+    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        raise Skip("no C compiler")
+    viewer = subprocess.run(["sh", os.path.join(TOP, "have-header"), "X11/IntrinsicP.h", "X11/Xaw/Form.h",
+                             "X11/Xmu/StdSel.h", "X11/extensions/XShm.h", "zlib.h", "jpeglib.h"],
+                            cwd=TOP, env=dict(make_env(), CC=cc), capture_output=True).returncode == 0
+    connect = subprocess.run(["sh", os.path.join(TOP, "have-header"), "X11/Xlib.h"],
+                             cwd=TOP, env=dict(make_env(), CC=cc), capture_output=True).returncode == 0
+    failed, done = [], 0
+    for d in CLIENT_DIRS:
+        if (d == "vncviewer" and not viewer) or (d == "vncconnect" and not connect):
+            continue
+        with open(os.path.join(TOP, d, "Makefile")) as f:
+            srcs = next(line.split("=", 1)[1].split() for line in f if line.startswith("SRCS"))
+        for s in srcs:
+            r = subprocess.run([cc, "-c", "-Werror=implicit-function-declaration", "-Werror=implicit-int",
+                                "-I" + os.path.join(TOP, d), "-I" + os.path.join(TOP, "include"),
+                                "-o", os.path.join(ctx.dir, "x.o"), os.path.join(TOP, d, s)],
+                               capture_output=True, text=True, timeout=120)
+            done += 1
+            if r.returncode:
+                failed.append("%s/%s: %s" % (d, s, next((line for line in r.stderr.splitlines() if "error" in line),
+                                                         r.stderr.strip()[-200:])))
+    if not done:
+        raise Skip("none of the programs' headers are here")
+    expect(not failed, "%d of %d files do not compile in %s's default C:\n%s" % (
+        len(failed), done, cc, "\n".join(failed)))
+
+
 def test_build_id(start, ctx):
     """build-id: the commit from git, or from .git when git refuses; never what a planted .git asks for"""
     need("git")
