@@ -1,14 +1,16 @@
 /*
  * xpra_load.c - loading the Xpra relay module: finding the file, checking
  * it, copying it where nothing can change it, and reading what dlopen would
- * load and run before dlopen is asked to.  Part of the relay's core, which
- * is linked into Xvnc (see xpra_mod.h), at the level of the operating
- * system only: what to do with a failure, and the log, are xpra_core.c's.
+ * load and run before dlopen is asked to; and for loading it again while
+ * the server runs, SIGUSR2 read from a signalfd and where an image lies in
+ * memory.  Part of the relay's core, which is linked into Xvnc (see
+ * xpra_mod.h), at the level of the operating system only: what to do with
+ * a failure, and the log, are xpra_core.c's.
  *
  * Compiled with no X header and none of the server's definitions, so that
- * _GNU_SOURCE, which memfd_create, dladdr and mkostemp need, never reaches
- * the server's structures: the core and the relay must see those through
- * the same feature macros.
+ * _GNU_SOURCE, which memfd_create, dladdr, mkostemp and dl_iterate_phdr
+ * need, never reaches the server's structures: the core and the relay must
+ * see those through the same feature macros.
  *
  * Why a copy.  glibc's dlopen returns the object it has loaded already when
  * the path is the same, or the file's device and inode are, so a module
@@ -40,9 +42,12 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <grp.h>
+#include <signal.h>
+#include <malloc.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <dlfcn.h>
 #include <link.h>
 #include <elf.h>
@@ -672,4 +677,125 @@ xlUnload(void *h, const char *name)
     }
     dlerror();
     return 1;
+}
+
+/* what xlImageRanges looks for, and what it finds */
+typedef struct {
+    const char *name;
+    XlRange *r;
+    int max, n;
+    int found;
+} XlRangeWalk;
+
+static int
+xlRangeOne(struct dl_phdr_info *info, size_t size, void *data)
+{
+    XlRangeWalk *w = (XlRangeWalk *)data;
+    int i;
+
+    if (!info->dlpi_name || strcmp(info->dlpi_name, w->name) != 0)
+	return 0;
+    w->found = 1;
+    for (i = 0; i < info->dlpi_phnum && w->n < w->max; i++) {
+	const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+
+	if (p->p_type != PT_LOAD || p->p_memsz == 0)
+	    continue;
+	w->r[w->n].start = (uintptr_t)(info->dlpi_addr + p->p_vaddr);
+	w->r[w->n].end = w->r[w->n].start + (uintptr_t)p->p_memsz;
+	w->n++;
+    }
+    return 1;				/* the one asked for: no more */
+}
+
+int
+xlImageRanges(const char *name, XlRange *r, int max)
+{
+    XlRangeWalk w;
+
+    w.name = name;
+    w.r = r;
+    w.max = max;
+    w.n = 0;
+    w.found = 0;
+    dl_iterate_phdr(xlRangeOne, &w);
+    return w.found ? w.n : -1;
+}
+
+
+/****************************************************************************/
+/* the heap, for the tests (TIGHTVNC_TEST_XPRA_HEAP) */
+
+long
+xlHeapInUse(void)
+{
+#if defined(__GLIBC__) && \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    struct mallinfo2 mi = mallinfo2();
+
+    /* in the arenas, and mapped on its own */
+    return (long)(mi.uordblks + mi.hblkhd);
+#else
+    return -1;
+#endif
+}
+
+
+/****************************************************************************/
+/*
+ * SIGUSR2.  Blocked, so that it interrupts no select: RFB's ReadExact and
+ * WriteExact take an interrupted select for an error and drop the viewer.
+ * Pending, it makes a signalfd readable, which wakes the main select; it
+ * is not lost, and several coalesce.
+ */
+
+int
+xlBlockUsr2(void (*backup)(int))
+{
+    struct sigaction sa;
+    sigset_t set;
+
+    /* SigCgt shows it handled, and it is caught should it ever be unblocked */
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = backup;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGUSR2, &sa, NULL) < 0)
+	return -1;
+    /*
+     * Blocked for good.  The server starts no process today; one started
+     * later inherits the mask, and must unblock SIGUSR2 itself.
+     */
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    return sigprocmask(SIG_BLOCK, &set, NULL);
+}
+
+int
+xlSignalFd(void)
+{
+    sigset_t set;
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    return signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
+}
+
+int
+xlDrainSignalFd(int fd)
+{
+    struct signalfd_siginfo si;
+    int n = 0;
+
+    for (;;) {
+	ssize_t got = read(fd, &si, sizeof(si));
+
+	if (got == (ssize_t)sizeof(si)) {
+	    n++;
+	    continue;
+	}
+	if (got < 0 && errno == EINTR)
+	    continue;
+	return n;			/* EAGAIN: no more */
+    }
 }

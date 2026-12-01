@@ -26,6 +26,8 @@ extern Bool xpraEnabled;
 extern int xpraProcessArgument(int argc, char *argv[], int i);
 extern void xpraUseMsg(void);
 
+/* called from OsVendorInit at every generation; acts once */
+extern void xpraEarlyInit(void);
 /* called from InitOutput, at start and again after every server reset */
 extern void xpraInit(void);
 /* called when the screen has been set up, after xpraInit */

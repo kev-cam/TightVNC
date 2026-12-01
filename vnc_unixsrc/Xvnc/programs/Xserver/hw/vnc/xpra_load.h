@@ -1,7 +1,7 @@
 /*
- * xpra_load.h - loading the Xpra relay module (xpra_load.c): the part of
- * the relay's core that deals with the operating system only.  See
- * xpra_mod.h for what the module is.
+ * xpra_load.h - loading the Xpra relay module, and loading it again on
+ * SIGUSR2 (xpra_load.c): the part of the relay's core that deals with the
+ * operating system only.  See xpra_mod.h for what the module is.
  *
  * Nothing here depends on the feature macros a file is compiled with:
  * xpra_load.c has _GNU_SOURCE, xpra_core.c the server's definitions, and
@@ -108,5 +108,32 @@ extern int xlInImage(const void *base, const char *name, const void *p);
  * 0 if it is still mapped.
  */
 extern int xlUnload(void *h, const char *name);
+
+/* a range of addresses an image is mapped at: [start, end) */
+typedef struct {
+    uintptr_t start, end;
+} XlRange;
+
+/*
+ * The PT_LOAD ranges of the image dlopened as name, its data as well as
+ * its code: how many (at most max), or -1 if no image of that name is
+ * loaded.
+ */
+extern int xlImageRanges(const char *name, XlRange *r, int max);
+
+/* the bytes malloc has handed out and not had back; -1 if it cannot say */
+extern long xlHeapInUse(void);
+
+/*
+ * SIGUSR2, for good: caught by backup (if anything ever unblocked it),
+ * then blocked, so that it interrupts nothing and waits for xlSignalFd.
+ */
+extern int xlBlockUsr2(void (*backup)(int));
+
+/* a signalfd for SIGUSR2, non-blocking: the fd, or -1 (errno says why) */
+extern int xlSignalFd(void);
+
+/* the signals waiting in a signalfd, read: how many there were */
+extern int xlDrainSignalFd(int fd);
 
 #endif /* XPRA_LOAD_H */

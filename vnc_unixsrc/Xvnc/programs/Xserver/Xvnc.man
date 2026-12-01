@@ -25,7 +25,7 @@ Xvnc \- an X server providing VNC connectivity
 [\-economictranslate] [\-lazytight] [\-desktop \fIname\fR] [\-alwaysshared]
 [\-nevershared] [\-dontdisconnect] [\-viewonly] [\-localhost]
 [\-interface ipaddr] [\-inetd] [\-compatiblekbd]
-[\-xpra] [\-xprasocket path] [\-xpraport port]
+[\-xpra] [\-xprasocket path] [\-xpraport port] [\-xpramodule path]
 [\fIX-options\fR...]
 .SH DESCRIPTION
 \fBXvnc\fR is a VNC (Virtual Network Computing) server. It acts like
@@ -167,6 +167,13 @@ it through a tunnel (\fBssh \-L\fR).  Any user of this machine can
 connect to it, though: take the session over, or, without anyone
 noticing, list its applications with their titles and command lines.
 May be given with \fB\-xpra\fR or \fB\-xprasocket\fR.
+.TP
+\fB\-xpramodule\fR \fIpath\fR
+The Xpra relay to load, and to load again on SIGUSR2 (see RELOADING THE
+RELAY below).  By default, \fI../lib/tightvnc/xpra\-relay.so\fR beside
+the executable, or \fIhw/vnc/xpra\-relay.so\fR in the build tree:
+whichever exists when the server starts.  Ignored without \fB\-xpra\fR,
+\fB\-xprasocket\fR or \fB\-xpraport\fR.
 .SH XPRA
 A VNC viewer shows the whole desktop in one window.  An Xpra client shows
 every top level window of the desktop as a window of its own, among the
@@ -265,6 +272,46 @@ answered without disturbing the client attached.  The list can lack a
 window that the first client to attach would bring onto the screen: when
 no window manager is running, a window wholly off the screen is moved
 onto it then, not when the list is asked for.
+.SH RELOADING THE RELAY
+The Xpra relay is a separate file, which Xvnc loads when it starts.
+SIGUSR2 (\fBtightvncserver \-reload :\fR\fIdisplay\fR) makes it load
+the file again and replace the relay it runs, without restarting the X
+server: every program keeps running, and VNC viewers notice nothing.
+.PP
+The Xpra client attached is sent the reason "server upgrade" after what
+was already on its way, and reconnects: stock xpra clients by themselves,
+\fBxpra\-view\fR from 0.5.  Its windows close and come back, at the X
+server's positions; the applications it had chosen stay chosen, since the
+server's instance and application ids do not change.  A client before its
+hello, an information request among them, goes on with the new relay.
+.PP
+The Xpra client's keys and buttons are released and its selections let
+go, as when any Xpra client goes; keys held through a VNC viewer at that
+moment are released too.
+.PP
+The log says what happened:
+"xpra: relay reloaded from \fIpath\fR (... load \fIK\fR) ...", or
+"xpra: reload failed: \fIwhy\fR; the relay of load \fIJ\fR ... goes on"
+\(em a refused file changes nothing.  The
+reload waits while a client has grabbed the server, and while a reset is
+pending; it also waits while X clients keep the server busy with
+requests, as the server's timers do.
+.PP
+The relay must be built from the same server headers, server definitions
+and interface as the running server, and need no library the server does
+not use.  Otherwise it is refused, and the refusal says why (interface,
+layout, header digest, undefined symbol, library).  A change elsewhere in
+the server is not refused, but takes effect only when the server is
+restarted: the log line then names the build the X server itself is.  The
+file must be a regular file belonging to root, to the server's user or to
+the executable's owner, no more writable than the executable, in a
+directory that no one else can write.
+.PP
+A server that predates this release dies of SIGUSR2;
+\fBtightvncserver \-reload\fR checks that first.
+.PP
+Files: \fIPREFIX/lib/tightvnc/xpra\-relay.so\fR, and
+\fIxpra\-relay.so.prev\fR, the one it replaced.
 .SH BUGS
 There are many security problems in current Xvnc implementation. It's
 recommended to restrict network access to Xvnc servers from untrusted

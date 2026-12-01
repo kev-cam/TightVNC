@@ -30,7 +30,8 @@
  * followed but not sent.
  *
  * This is the relay module, xpra-relay.so, which the X server loads at
- * start-up (xpra_core.c, xpra_load.c; the interface is xpra_mod.h).  What
+ * start-up, and loads again on SIGUSR2 to replace the one running
+ * (xpra_core.c, xpra_load.c; the interface is xpra_mod.h).  What
  * must outlive it is the core's: the command line, the listening sockets,
  * the application table and its ids, the instance, the timer, the four
  * request handlers watched, and every fd the main select watches for it.

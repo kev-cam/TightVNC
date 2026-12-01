@@ -19,6 +19,8 @@ xwininfo, a window manager, xpra) is skipped, which is not a failure.
 
 import ctypes
 import ctypes.util
+import fcntl
+import grp
 import os
 import random
 import re
@@ -29,13 +31,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from xpraproto import XpraClient, RfbViewer, Closed, rfb_grab, compare, rencode, lz4_store  # noqa: E402
+from xpraproto import XpraClient, RfbViewer, Closed, rfb_grab, compare, rencode, lz4_store, frame  # noqa: E402
 
 TOP = os.path.dirname(HERE)
 DEFAULT_XVNC = os.path.join(TOP, "Xvnc", "programs", "Xserver", "Xvnc")
@@ -91,7 +94,8 @@ def free_display():
 class Server:
     """An Xvnc on a display of its own, and the programs run on it."""
 
-    def __init__(self, xvnc, workdir, geometry="1400x1000", verbose=False, args=(), rgb=True, env=None):
+    def __init__(self, xvnc, workdir, geometry="1400x1000", verbose=False, args=(), rgb=True, env=None,
+                 xpra=True):
         self.dir = workdir
         self.display = free_display()
         self.rfb_port = free_port()
@@ -116,8 +120,10 @@ class Server:
         rgb = next((r for r in RGB_FILES if os.path.exists(r + ".txt")), None)
         cmd = [xvnc, ":%d" % self.display, "-auth", self.auth, "-nolisten", "tcp", "-localhost",
                "-geometry", geometry, "-depth", "24", "-rfbport", str(self.rfb_port),
-               "-desktop", "tightvnc tests", "-fp", fonts,
-               "-xprasocket", self.socket, "-xpraport", str(self.xpra_port)]
+               "-desktop", "tightvnc tests", "-fp", fonts]
+        # xpra=False: no Xpra option at all (args may still give -xpramodule)
+        if xpra:
+            cmd += ["-xprasocket", self.socket, "-xpraport", str(self.xpra_port)]
         if rgb and colours:
             cmd += ["-co", rgb]
         cmd += list(args)
@@ -126,7 +132,7 @@ class Server:
                                      stdin=subprocess.DEVNULL, cwd=workdir,
                                      env=dict(os.environ, **env) if env else None)
         self.verbose = verbose
-        if not wait_for(lambda: os.path.exists(self.socket) and
+        if not wait_for(lambda: (os.path.exists(self.socket) or not xpra) and
                         os.path.exists("/tmp/.X11-unix/X%d" % self.display) or
                         self.proc.poll() is not None, 10):
             raise AssertionError("the server did not start: " + self.tail())
@@ -1267,20 +1273,24 @@ def test_type1_fonts(start, ctx):
         ", ".join("%s (%s)" % (f, "/".join(names.get(e, str(e)) for e in errors)) for f, errors in failed[:6])))
 
 
+def stress_script(seed, lines=400):
+    """A program for an xterm: lines of random length, fast, with short pauses; then it waits."""
+    return ("import random, sys, time\n"
+            "random.seed(%d)\n"
+            "for i in range(%d):\n"
+            "    sys.stdout.write('line %%d %%s\\n' %% (i, 'x' * random.randrange(60)))\n"
+            "    sys.stdout.flush()\n"
+            "    if random.random() < 0.3: time.sleep(random.random() * 0.02)\n"
+            "time.sleep(60)\n") % (seed, lines)
+
+
 def test_output_stress(start, ctx):
     """fast output and scrolling: nothing is lost on the way to the client"""
     need("xterm")
     srv = start()
-    script = ("import random, sys, time\n"
-              "random.seed(%d)\n"
-              "for i in range(400):\n"
-              "    sys.stdout.write('line %%d %%s\\n' %% (i, 'x' * random.randrange(60)))\n"
-              "    sys.stdout.flush()\n"
-              "    if random.random() < 0.3: time.sleep(random.random() * 0.02)\n"
-              "time.sleep(60)\n")
     for round_ in range(3):
         app = srv.run("xterm", "-geometry", "80x24+%d+%d" % (50 + 30 * round_, 50),
-                      "-e", sys.executable, "-c", script % round_)
+                      "-e", sys.executable, "-c", stress_script(round_))
         c = srv.client()
         c.attach()
         expect(wait_for(lambda: c.pump(0.2) and c.find(cls="XTerm"), 5), "no xterm window")
@@ -1561,7 +1571,7 @@ def test_xpra_fd_limit(start, ctx):
 
 
 def test_server_reset(start, ctx):
-    """when the last X program exits the X server resets: clients stay"""
+    """the last X program exits, and others come: the Xpra client stays (the server resets on SIGHUP only: reload_reset)"""
     need("xclock", "xterm")
     srv = start()
     app = srv.run("xclock")
@@ -1594,7 +1604,7 @@ def test_server_reset(start, ctx):
 
 
 def test_rfb_across_reset(start, ctx):
-    """a VNC viewer stays connected across the X server's reset, and is updated after it"""
+    """a VNC viewer stays connected while the X programs all exit and others come, and is updated after"""
     need("xclock", "xterm")
     srv = start()
     app = srv.run("xclock", "-update", "1")
@@ -1629,21 +1639,24 @@ WINDOW_MANAGERS = (
 )
 
 
-def test_window_manager(start, ctx):
-    """under a window manager the application's window is shared, not the frame"""
-    need("xterm", "xwininfo")
-    srv = start()
-    wm = None
+def start_wm(srv):
+    """The first window manager of WINDOW_MANAGERS that runs on the server, started: its command.
+    Skip if there is none."""
     for cmd in WINDOW_MANAGERS:
         if not shutil.which(cmd[0]):
             continue
         p = srv.run(*cmd)
         time.sleep(1.5)
         if p.poll() is None:
-            wm = cmd[0]
-            break
-    if not wm:
-        raise Skip("no window manager that runs on this server")
+            return cmd[0]
+    raise Skip("no window manager that runs on this server")
+
+
+def test_window_manager(start, ctx):
+    """under a window manager the application's window is shared, not the frame"""
+    need("xterm", "xwininfo")
+    srv = start()
+    wm = start_wm(srv)
     srv.run("xterm", "-geometry", "80x24+100+100", "-T", "managed", "-e", "sh", "-c", "ls -la /; sleep 60")
     srv.run("xterm", "-geometry", "80x24+200+160", "-T", "second", "-e", "sleep", "60")
     time.sleep(1.5)
@@ -2012,22 +2025,28 @@ class XSelectionEvent(ctypes.Structure):
                 ("target", ctypes.c_ulong), ("property", ctypes.c_ulong), ("time", ctypes.c_ulong)]
 
 
+class XPropertyEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("atom", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("state", ctypes.c_int)]
+
+
 class XEvent(ctypes.Union):
     _fields_ = [("type", ctypes.c_int), ("xclient", XClientMessage),
                 ("xselectionrequest", XSelectionRequestEvent), ("xselection", XSelectionEvent),
-                ("pad", ctypes.c_long * 24)]
+                ("xproperty", XPropertyEvent), ("pad", ctypes.c_long * 24)]
 
 
-# event types, and predefined atoms
-KEY_PRESS, KEY_RELEASE, SELECTION_REQUEST, SELECTION_NOTIFY = 2, 3, 30, 31
-XA_ATOM, XA_STRING, XA_WM_NAME = 4, 31, 39
-
-# When the server dies under an XConn, the test fails and the run goes on:
-# what Xlib does by default is say so on stderr and end the process.
-X_IO_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
-X_IO_ERROR_EXIT_HANDLER = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
-x_io_error_quiet = X_IO_ERROR_HANDLER(lambda dpy: 0)
-x_io_error_go_on = X_IO_ERROR_EXIT_HANDLER(lambda dpy, data: None)
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("width", ctypes.c_int), ("height", ctypes.c_int),
+                ("border_width", ctypes.c_int), ("depth", ctypes.c_int), ("visual", ctypes.c_void_p),
+                ("root", ctypes.c_ulong), ("c_class", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+                ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+                ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
+                ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong), ("map_installed", ctypes.c_int),
+                ("map_state", ctypes.c_int), ("all_event_masks", ctypes.c_long),
+                ("your_event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p)]
 
 
 class XErrorEvent(ctypes.Structure):
@@ -2036,10 +2055,24 @@ class XErrorEvent(ctypes.Structure):
                 ("minor_code", ctypes.c_ubyte)]
 
 
-# For a request a test expects may fail: the error is kept, where Xlib's
-# own handler would end the process
+# event types, and predefined atoms
+KEY_PRESS, KEY_RELEASE, PROPERTY_NOTIFY, SELECTION_REQUEST, SELECTION_NOTIFY = 2, 3, 28, 30, 31
+XA_ATOM, XA_CARDINAL, XA_STRING, XA_WM_NAME = 4, 6, 31, 39
+PROPERTY_DELETE, INPUT_ONLY, BAD_WINDOW = 1, 2, 3
+
+# When the server dies under an XConn, the test fails and the run goes on:
+# what Xlib does by default is say so on stderr and end the process.
+X_IO_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+X_IO_ERROR_EXIT_HANDLER = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+x_io_error_quiet = X_IO_ERROR_HANDLER(lambda dpy: 0)
+x_io_error_go_on = X_IO_ERROR_EXIT_HANDLER(lambda dpy, data: None)
+# For a test that looks for the X errors its own connections are sent (XConn.record_errors): what
+# Xlib does by default is end the process at the first.
 X_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
-BAD_ALLOC, BAD_NAME = 11, 15
+x_errors = []           # (display, error code, request code)
+x_error_record = X_ERROR_HANDLER(
+    lambda dpy, ev: x_errors.append((dpy, ev.contents.error_code, ev.contents.request_code)) or 0)
+BAD_ALLOC, BAD_NAME = 11, 15    # error codes (XConn.load_font)
 
 
 class XConn:
@@ -2084,6 +2117,16 @@ class XConn:
         x.XSync.argtypes = [vp, i]
         x.XFlush.argtypes = [vp]
         x.XCloseDisplay.argtypes = [vp]
+        x.XQueryKeymap.argtypes = [vp, ctypes.POINTER(ctypes.c_ubyte * 32)]
+        x.XQueryPointer.argtypes = [vp, ul, ctypes.POINTER(ul), ctypes.POINTER(ul), ctypes.POINTER(i),
+                                    ctypes.POINTER(i), ctypes.POINTER(i), ctypes.POINTER(i), ctypes.POINTER(u)]
+        x.XQueryTree.argtypes = [vp, ul, ctypes.POINTER(ul), ctypes.POINTER(ul),
+                                 ctypes.POINTER(ctypes.POINTER(ul)), ctypes.POINTER(u)]
+        x.XGetWindowAttributes.argtypes = [vp, ul, ctypes.POINTER(XWindowAttributes)]
+        x.XDestroyWindow.argtypes = [vp, ul]
+        x.XFree.argtypes = [vp]
+        x.XSetErrorHandler.restype = vp
+        x.XSetErrorHandler.argtypes = [X_ERROR_HANDLER]
         # Xlib finds the cookie through the environment
         old = os.environ.get("XAUTHORITY")
         os.environ["XAUTHORITY"] = srv.auth
@@ -2257,6 +2300,56 @@ class XConn:
         root = self.x.XDefaultRootWindow(self.dpy)
         self.x.XSendEvent(self.dpy, root, 0, (1 << 19) | (1 << 20), ctypes.byref(ev))
         self.x.XSync(self.dpy, 0)
+
+    def keymap(self):
+        """The keycodes that are down (XQueryKeymap)."""
+        keys = (ctypes.c_ubyte * 32)()
+        self.x.XQueryKeymap(self.dpy, ctypes.byref(keys))
+        return {i * 8 + b for i in range(32) for b in range(8) if keys[i] & (1 << b)}
+
+    def pointer_buttons(self):
+        """The pointer's buttons that are down, as bits: button 1 is 1 (XQueryPointer)."""
+        root, child, mask = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_uint()
+        rx, ry, wx, wy = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        self.x.XQueryPointer(self.dpy, self.x.XDefaultRootWindow(self.dpy), ctypes.byref(root), ctypes.byref(child),
+                             ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy),
+                             ctypes.byref(mask))
+        return (mask.value >> 8) & 0x1f
+
+    def server_input_only(self):
+        """The root's children that are InputOnly and the server's own (client 0: none of CLIENT_BITS,
+        0x1fc00000, set): the Xpra relay's clipboard window, once there is one."""
+        root, parent, n = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_uint()
+        kids = ctypes.POINTER(ctypes.c_ulong)()
+        if not self.x.XQueryTree(self.dpy, self.x.XDefaultRootWindow(self.dpy), ctypes.byref(root),
+                                 ctypes.byref(parent), ctypes.byref(kids), ctypes.byref(n)):
+            return []
+        found = []
+        try:
+            for k in range(n.value):
+                attr = XWindowAttributes()
+                if not kids[k] & 0x1fc00000 and \
+                        self.x.XGetWindowAttributes(self.dpy, kids[k], ctypes.byref(attr)) and \
+                        attr.c_class == INPUT_ONLY:
+                    found.append(kids[k])
+        finally:
+            if kids:
+                self.x.XFree(kids)
+        return found
+
+    def destroy_window(self, xid):
+        """Any client's window (this server checks no owner: no XCSECURITY)."""
+        self.x.XDestroyWindow(self.dpy, xid)
+        self.x.XSync(self.dpy, 0)
+
+    def record_errors(self, on=True):
+        """The X errors of every connection of the test recorded in x_errors, rather than ending the
+        process (Xlib's way); on=False: Xlib's way again."""
+        self.x.XSetErrorHandler(x_error_record if on else X_ERROR_HANDLER())
+
+    def errors(self):
+        """The X errors recorded for this connection: [(error code, request code)]."""
+        return [(e, r) for d, e, r in x_errors if d == self.dpy]
 
     def close(self, retain=False):
         """retain: what it made stays after it has gone (RetainPermanent)."""
@@ -3251,6 +3344,1392 @@ def test_relay_exit_quiet(start, ctx):
         expect(not left, "after SIGTERM the server left %s behind" % " and ".join(left))
     finally:
         srv.stop()
+
+
+# ---------------------------------------------------------------------------
+# loading the relay again while the server runs (SIGUSR2)
+
+
+def log_size(srv):
+    """Where the server's log ends now: for log_lines(srv, since=...)."""
+    return os.path.getsize(srv.log)
+
+
+def log_lines(srv, since=0):
+    """The whole lines of the server's log after byte since (one still being written is left out)."""
+    with open(srv.log, "rb") as f:
+        f.seek(since)
+        data = f.read()
+    return data[:data.rfind(b"\n") + 1].decode(errors="replace").splitlines()
+
+
+def wait_log(srv, since, text, seconds=10):
+    """The first line after since that has text in it, once there is one; None after seconds."""
+    return wait_for(lambda: next((line for line in log_lines(srv, since) if text in line), None), seconds)
+
+
+def reload(srv, timeout=10):
+    """SIGUSR2 to the server: the first line its log has after that saying the relay was loaded
+    again ("xpra: relay reloaded") or could not be ("xpra: reload failed")."""
+    since = log_size(srv)
+    os.kill(srv.proc.pid, signal.SIGUSR2)
+    line = wait_for(lambda: next((line for line in log_lines(srv, since)
+                                  if "xpra: relay reloaded" in line or "xpra: reload failed" in line), None),
+                    timeout)
+    expect(line, "no reload within %d s of SIGUSR2: %s" % (timeout, srv.tail()))
+    return line
+
+
+def reload_load(line):
+    """The load number of the relay a reload line says was loaded."""
+    m = re.search(r", load (\d+)\) in \d+ ms", line)
+    expect(m, "not a reload line: %r" % line)
+    return int(m.group(1))
+
+
+def fd_count(srv):
+    return len(os.listdir("/proc/%d/fd" % srv.proc.pid))
+
+
+def relay_maps(srv):
+    """The relay images the server has mapped: the names of its memfd copies (/memfd:xpra-relay-K), or
+    of the file copies made instead (.../xvnc-relay-...), without " (deleted)"."""
+    names = set()
+    with open("/proc/%d/maps" % srv.proc.pid) as f:
+        for line in f:
+            parts = line.split(None, 5)
+            if len(parts) < 6:
+                continue
+            name = parts[5].strip()
+            if name.endswith(" (deleted)"):
+                name = name[:-len(" (deleted)")]
+            if re.match(r"/memfd:xpra-relay-\d+$", name) or "/xvnc-relay-" in name:
+                names.add(name)
+    return names
+
+
+def root_children(srv):
+    """The ids of the root window's children, mapped or not (xwininfo -root -children)."""
+    ids = set()
+    for line in srv.output("xwininfo", "-root", "-children").splitlines():
+        word = line.split()[0] if line.split() else ""
+        if line.startswith("  ") and word.startswith("0x"):
+            ids.add(int(word, 16))
+    return ids
+
+
+def memfd_seals(srv, k):
+    """The seals of the server's copy of the relay of load k, read through /proc/PID/fd."""
+    fds = "/proc/%d/fd" % srv.proc.pid
+    want = "/memfd:xpra-relay-%d (deleted)" % k
+    for n in os.listdir(fds):
+        try:
+            if os.readlink(os.path.join(fds, n)) != want:
+                continue
+        except OSError:
+            continue
+        fd = os.open(os.path.join(fds, n), os.O_RDONLY)
+        try:
+            return fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+        finally:
+            os.close(fd)
+    raise AssertionError("the server has no fd for %s" % want)
+
+
+def heap_in_use(srv, since=0):
+    """The number of the last "xpra: heap in use N" line after since (TIGHTVNC_TEST_XPRA_HEAP=1)."""
+    found = [line for line in log_lines(srv, since) if "xpra: heap in use " in line]
+    expect(found, "no heap line in the log: %s" % srv.tail())
+    return int(found[-1].rsplit(" ", 1)[1])
+
+
+def relay_note(server):
+    """What a load line adds when the relay is of another build than the X server."""
+    return "the X server itself is build %s: changes outside the relay need a restart" % server
+
+
+class RfbPump:
+    """An RfbViewer read all along, in a thread of its own: the server never waits on it (it writes to
+    a viewer with a blocking write)."""
+
+    def __init__(self, port, **kw):
+        self.v = RfbViewer(port, **kw)
+        self.stopping = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stopping and not self.v.closed:
+            self.v.pump(0.2)
+
+    @property
+    def updates(self):
+        return self.v.updates
+
+    @property
+    def closed(self):
+        return self.v.closed
+
+    def close(self):
+        self.stopping = True
+        self.thread.join(5)
+        self.v.close()
+
+
+def close_x(srv, *conns):
+    """The test's X connections closed, if the server still answers: XCloseDisplay waits for its answer,
+    and would wait for ever on a server that has stopped (the run stops the server after the test, which
+    ends the connections as well)."""
+    if srv.alive() and xdpyinfo_answers(srv, 3):
+        for x in conns:
+            x.close()
+
+
+def read_to_end(c, seconds):
+    """What the server sends c until it closes the connection, read as it comes: (the whole packets,
+    how it ended: "eof", "reset", another error or "open", and what is left over: the bytes of a packet
+    left unfinished, or why what came is not packets)."""
+    end = time.monotonic() + seconds
+    how = "open"
+    while time.monotonic() < end:
+        c.sock.settimeout(max(0.01, end - time.monotonic()))
+        try:
+            data = c.sock.recv(1 << 20)
+        except socket.timeout:
+            continue
+        except ConnectionResetError:
+            how = "reset"
+            break
+        except OSError as e:
+            how = "error: %s" % e
+            break
+        if not data:
+            how = "eof"
+            break
+        c.buf += data
+    packets = []
+    try:
+        while True:
+            p = c._read_packet(time.monotonic() - 1)       # what has come only
+            if p is None:
+                break
+            packets.append(p)
+    except Exception as e:      # whatever the decoder trips over in what is not packets
+        return packets, how, "after %d packets, %s: %s" % (len(packets), type(e).__name__, e)
+    return packets, how, "%d bytes of a packet" % len(c.buf) if c.buf else ""
+
+
+def small_tcp_client(srv, rcvbuf=65536):
+    """An Xpra client over TCP with a receive buffer this small, set before it connects (set later, the
+    window it was given stays): on loopback the kernel would otherwise take megabytes of what the server
+    sends, and nothing would pile up in the relay.  XpraClient makes its own socket, with
+    socket.create_connection: that is what is replaced, for this one connection."""
+    create = socket.create_connection
+
+    def connect(address, *args, **kw):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        s.connect(address)
+        return s
+
+    socket.create_connection = connect
+    try:
+        return srv.client(tcp=True)
+    finally:
+        socket.create_connection = create
+
+
+def is_clock(app):
+    return app.get("class-instance") == ["tclock", "XClock"]
+
+
+def reload_session(start, ctx, wm):
+    """test_reload, and under a window manager test_reload_wm."""
+    need("xterm", "xclock", "xwininfo")
+    exe = appwin_helper(ctx)
+    server = server_build(ctx.xvnc)
+    relay = relay_copy(built_relay(ctx), os.path.join(ctx.dir, "relay.so"))
+    srv = start(args=["-xpramodule", relay])
+    wm_pid = None
+    if wm:
+        start_wm(srv)
+        wm_pid = srv.apps[-1].pid
+    out = os.path.join(ctx.dir, "typed.txt")
+    progs = [srv.run(exe, "alpha", "--at", "40,40"),
+             srv.run(exe, "beta", "--at", "400,40", "--connections", "2"),
+             srv.run("xterm", "-geometry", "80x24+40+300", "-T", "typed", "-e", "sh", "-c", "cat > '%s'" % out),
+             srv.run("xclock", "-update", "1", "-geometry", "120x120+800+40", "-name", "tclock")]
+    alpha = progs[0]
+    x = XConn(srv)
+    v = None
+    try:
+        x.window("kept", 800, 300, 200, 100)
+        v = RfbPump(srv.rfb_port)
+        names = ("alpha", "beta", "beta second", "typed", "kept")
+        apps1 = wait_apps(srv, lambda apps: all(titled(apps, t) for t in names) and any(is_clock(a) for a in apps))
+        expect(all(titled(apps1, t) for t in names) and any(is_clock(a) for a in apps1),
+               "the applications: %r" % apps1)
+        hello1 = ask_apps(srv)
+        apps1 = hello1["applications"]
+        ids = {t: titled(apps1, t)["id"] for t in names}
+        ids["clock"] = next(a for a in apps1 if is_clock(a))["id"]
+        if wm:
+            expect(not any(a["pid"] == wm_pid for a in apps1), "the window manager is listed: %r" % apps1)
+        ino = os.stat(srv.socket).st_ino
+
+        # c chooses alpha and the xterm (and under a window manager beta, which is then minimised)
+        c = srv.client()
+        c.attach(**APPS)
+        expect(wait_apps_sent(c, lambda apps: all(by_id(apps, i) for i in ids.values())),
+               "the client's list: %r" % apps_sent(c))
+        chosen = [ids["alpha"], ids["typed"]] + ([ids["beta"]] if wm else [])
+        c.send("select-applications", chosen)
+        awin, twin = wait_window(c, "alpha"), wait_window(c, "typed")
+        expect(awin and twin, "the chosen windows: %r" % list(c.windows.values()))
+        axid = awin.metadata["xid"]
+        if wm:
+            bwin = wait_window(c, "beta")
+            expect(bwin, "beta's window was not sent")
+            x.minimise(bwin.metadata["xid"])
+            expect(wait_apps_sent(c, lambda apps: (by_id(apps, ids["beta"]) or {}).get("hidden") == 1),
+                   "beta minimised: %r" % apps_sent(c))
+        c.settle()
+        u0 = v.updates
+        expect(u0 >= 1 and not v.closed, "the VNC viewer had %d updates before the reload" % u0)
+
+        st = os.stat(relay_copy(built_relay(ctx), relay))       # a new inode
+        line = reload(srv)
+        expect("xpra: relay reloaded from %s (" % os.path.realpath(relay) in line, "the reload: %r" % line)
+
+        # (1) the client attached is told why, last, and the connection ends
+        expect(c.pump(5, lambda c: c.closed), "the client attached was not let go of: %s" % srv.tail(5))
+        expect(c.disconnected == "server upgrade" and c.packets[-1] == ["disconnect", "server upgrade"],
+               "the client was told %r, last %r" % (c.disconnected, c.packets[-1:]))
+
+        # (3) the same server: instance, start time, applications and their ids
+        for tcp in (False, True):
+            hello = ask_apps(srv, tcp=tcp)
+            expect(hello and hello.get("tightvnc.instance") == hello1["tightvnc.instance"] and
+                   hello.get("start_time") == hello1["start_time"],
+                   "after the reload: instance %r, start time %r; before %r, %r" %
+                   ((hello or {}).get("tightvnc.instance"), (hello or {}).get("start_time"),
+                    hello1["tightvnc.instance"], hello1["start_time"]))
+            expect(hello.get("tightvnc.attached") == "", "attached: %r" % hello.get("tightvnc.attached"))
+            for a in apps1:
+                b = by_id(hello["applications"], a["id"])
+                expect(b and (b["pid"], b["command"], b.get("class-instance")) ==
+                       (a["pid"], a["command"], a.get("class-instance")),
+                       "application %r after the reload: %r" % (a, b))
+            if wm:
+                b = by_id(hello["applications"], ids["beta"])
+                expect(b["hidden"] == 1, "beta, minimised, after the reload: %r" % b)
+                # its minimising animation (a popup) has made it an application: none of the frames
+                # may count as its windows
+                expect(not any(a["pid"] == wm_pid and (a["windows"] or a["hidden"]) for a in hello["applications"]),
+                       "the window manager is listed with windows: %r" % hello["applications"])
+
+        # (8) one client told, nothing carried over or drained; a note only if the builds differ
+        expect('told "server upgrade": 1, carried over: 0, drained: 0' in line, "the reload line: %r" % line)
+        info = relay_info(srv)
+        build = (info["tightvnc.relay"] or "")[len(RELEASE + " (build "):-1]
+        expect((relay_note(server) in line) == (build != server),
+               "relay build %s, server build %s: %r" % (build, server, line))
+
+        # (2) every program is there; a window the old connection makes now is shown; RFB goes on
+        expect(all(p.poll() is None for p in progs), "a program has gone: %r" % [p.poll() for p in progs])
+        x.window("kept later", 1000, 300, 150, 100)
+        a2 = srv.client()
+        a2.attach()
+        expect(wait_window(a2, "kept later"), "the old connection's new window: %r" % list(a2.windows.values()))
+        a2.close()
+        expect(wait_for(lambda: v.updates > u0 + 1, 5) and not v.closed,
+               "the VNC viewer: %d updates before the reload, %d after%s" %
+               (u0, v.updates, ", closed" if v.closed else ""))
+
+        # (4) chosen again by the old ids: the same windows, typed into, a dialog, a clock that ticks
+        c2 = srv.client()
+        c2.attach(**APPS)
+        expect(wait_apps_sent(c2, lambda apps: all(by_id(apps, i) for i in ids.values())),
+               "the list after the reload: %r" % apps_sent(c2))
+        c2.send("select-applications", [ids["alpha"], ids["typed"], ids["clock"]] + ([ids["beta"]] if wm else []))
+        awin2, twin2 = wait_window(c2, "alpha"), wait_window(c2, "typed")
+        expect(awin2 and twin2, "chosen again: %r" % list(c2.windows.values()))
+        expect(awin2.metadata.get("tightvnc.app") == ids["alpha"] and awin2.metadata.get("xid") == axid,
+               "alpha's window after the reload: %r (it was app %d, xid %#x)" % (awin2.metadata, ids["alpha"], axid))
+        if wm:
+            expect((twin2.w, twin2.h) == (484, 316), "the frame was sent, not the xterm: %r" % twin2)
+            beta = by_id(wait_apps_sent(c2, lambda apps: (by_id(apps, ids["beta"]) or {}).get("selected")) or [],
+                         ids["beta"])
+            expect(beta and beta["selected"] and beta["hidden"] == 1, "beta, minimised, chosen again: %r" % beta)
+        c2.focus(twin2)
+        c2.pointer(twin2, 50, 50)
+        c2.type(twin2, "after the reload\n")
+        expect(wait_for(lambda: c2.pump(0.2) and os.path.exists(out) and open(out).read() == "after the reload\n", 6),
+               "typed through the new relay, the xterm got %r" % (open(out).read() if os.path.exists(out) else None))
+        # each brought to the front, whole (a window manager does not keep them apart); not the clock,
+        # which ticks
+        for w in (awin2, twin2):
+            c2.focus(w)
+            c2.settle()
+            pixels_agree(srv, c2, [w])
+        cwin = next((w for w in c2.windows.values() if w.metadata.get("tightvnc.app") == ids["clock"]), None)
+        expect(cwin, "xclock's window: %r" % list(c2.windows.values()))
+        n = cwin.draws
+        expect(wait_for(lambda: c2.pump(0.2) and cwin.draws >= n + 2, 5), "xclock's draws stopped: %d" % cwin.draws)
+        os.kill(alpha.pid, signal.SIGUSR1)
+        dialog = wait_window(c2, "alpha dialog")
+        expect(dialog and dialog.metadata.get("transient-for") == awin2.wid,
+               "alpha's dialog: %r" % (dialog and dialog.metadata))
+
+        # (5) a program started now: an id above every earlier one, its pid and command known
+        gamma = srv.run(exe, "gamma", "--at", "40,620")
+        g = titled(wait_apps(srv, lambda apps: titled(apps, "gamma")), "gamma")
+        expect(g and g["id"] > max(a["id"] for a in apps1) and g["pid"] == gamma.pid and
+               g["command"] == "%s gamma --at 40,620" % exe, "gamma: %r (ids so far %r)" % (g, ids))
+
+        # (6) the same listening sockets
+        expect(os.stat(srv.socket).st_ino == ino, "the Xpra socket was made again")
+        expect(ask_apps(srv, tcp=True), "the TCP port does not answer")
+
+        # (7) the new file, its copy sealed, and only it mapped
+        info = relay_info(srv)
+        expect(info["tightvnc.relay.file"] == "%d:%d" % (st.st_dev, st.st_ino) and info["tightvnc.relay.load"] == 2,
+               "after the reload: %r, the new file is %d:%d" % (info, st.st_dev, st.st_ino))
+        expect(relay_maps(srv) == {"/memfd:xpra-relay-2"}, "mapped: %r" % relay_maps(srv))
+        seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+        expect(memfd_seals(srv, 2) & seals == seals, "the copy's seals: %#x" % memfd_seals(srv, 2))
+
+        # and a client that chose nothing: one that does not choose then gets every window
+        c3 = srv.client()
+        c3.attach(**APPS)
+        expect(wait_apps_sent(c3, lambda apps: titled(apps, "gamma")), "the list: %r" % apps_sent(c3))
+        line = reload(srv)
+        expect("xpra: relay reloaded" in line and reload_load(line) == 3, "the second reload: %r" % line)
+        expect(c3.pump(5, lambda c: c.closed) and c3.disconnected == "server upgrade",
+               "the client that chose nothing: %r" % c3.disconnected)
+        c4 = srv.client()
+        c4.attach()
+        want = {"alpha", "beta second", "typed", "kept", "kept later", "gamma", "alpha dialog"} | \
+            (set() if wm else {"beta"})
+        got = wait_for(lambda: c4.pump(0.2) and want <= {w.title() for w in c4.windows.values()} and
+                       any(w.metadata.get("tightvnc.app") == ids["clock"] for w in c4.windows.values()), 5)
+        expect(got, "a client that does not choose after the reload: %r" % list(c4.windows.values()))
+        expect(relay_maps(srv) == {"/memfd:xpra-relay-3"}, "mapped: %r" % relay_maps(srv))
+    finally:
+        if v:
+            v.close()
+        close_x(srv, x)
+
+
+def test_reload(start, ctx):
+    """SIGUSR2 loads the relay again: programs stay, the client attached is told "server upgrade", ids stay"""
+    reload_session(start, ctx, False)
+
+
+def test_reload_wm(start, ctx):
+    """a reload under a window manager: managed windows found again, not the frames; a minimised one stays chosen"""
+    reload_session(start, ctx, True)
+
+
+def test_relay_abi_real(start, ctx):
+    """relays built from this tree with another layout or digest are refused at a reload; another build loads, said"""
+    if not tree_server(ctx):
+        raise Skip("the server under test is not this tree's")
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        raise Skip("no C compiler")
+    with open(os.path.join(WIRE_SRC, "relay-cc.txt")) as f:
+        relay_cc = f.read().split()
+    with open(os.path.join(WIRE_SRC, "Makefile")) as f:
+        libs = next(line for line in f if line.startswith("RELAY_LIBS = ")).split("=", 1)[1].split()
+    server = server_build(ctx.xvnc)
+
+    def build(name, source, *defs):
+        obj, so = os.path.join(ctx.dir, name + ".o"), os.path.join(ctx.dir, name + ".so")
+        r = subprocess.run(relay_cc + list(defs) + ["-o", obj, source], cwd=WIRE_SRC, capture_output=True, text=True)
+        expect(r.returncode == 0, "the relay %s does not compile: %s" % (name, r.stderr[-600:]))
+        r = subprocess.run([cc, "-shared", "-Wl,--version-script=xpra-relay.map", "-o", so, obj,
+                            "xpra_wire.pic.o"] + libs, cwd=WIRE_SRC, capture_output=True, text=True)
+        expect(r.returncode == 0, "the relay %s does not link: %s" % (name, r.stderr[-600:]))
+        os.chmod(so, 0o644)
+        return so
+
+    skew = build("skew", "xpra.c", "-DXPRA_ABI_TEST_SKEW")
+    digest = build("digest", "xpra.c", '-DXPRA_HEADER_DIGEST="0"')
+    # another build of the same sources: buildid.h beside the copy is found first
+    shutil.copy(os.path.join(WIRE_SRC, "xpra.c"), ctx.dir)
+    with open(os.path.join(ctx.dir, "buildid.h"), "w") as f:
+        f.write('#define XVNCRELEASE "%s"\n#define XVNCBUILD "test-build"\n' % RELEASE)
+    other = build("other", os.path.join(ctx.dir, "xpra.c"))
+
+    path = os.path.join(ctx.dir, "relay.so")
+    srv = start(args=["-xpramodule", relay_copy(built_relay(ctx), path)])
+    relay_copy(skew, path)
+    line = reload(srv)
+    m = re.search(r"layout table of (\d+) entries, this server has (\d+)", line)
+    expect("xpra: reload failed" in line and m and int(m.group(1)) == int(m.group(2)) + 1,
+           "a relay with one layout entry more: %r" % line)
+    relay_copy(digest, path)
+    line = reload(srv)
+    expect("xpra: reload failed: header digest 0, this server has " in line, "a relay with digest 0: %r" % line)
+    relay_copy(other, path)
+    line = reload(srv)
+    expect("xpra: relay reloaded" in line and line.rstrip().endswith(relay_note(server)),
+           "a relay of another build: %r" % line)
+    info = relay_info(srv)
+    expect(info["tightvnc.relay"] == "%s (build test-build)" % RELEASE and
+           info["tightvnc"] == "%s (build %s)" % (RELEASE, server),
+           "after a relay of another build: tightvnc %r, tightvnc.relay %r; -version says build %s" %
+           (info["tightvnc"], info["tightvnc.relay"], server))
+
+
+def test_reload_repeated(start, ctx):
+    """thirty reloads, alternately of a new file and the same one: nothing leaks, nothing of the server changes"""
+    helper = clip_helper(ctx)
+    exe = appwin_helper(ctx)
+    path = relay_copy(built_relay(ctx), os.path.join(ctx.dir, "relay.so"))
+    srv = start(args=["-xpramodule", path], env={"TIGHTVNC_TEST_XPRA_HEAP": "1"})
+    srv.run(exe, "alpha", "--at", "40,40")
+    srv.run(exe, "beta", "--at", "400,40")
+    apps = wait_apps(srv, lambda apps: titled(apps, "alpha") and titled(apps, "beta"))
+    expect(titled(apps, "alpha") and titled(apps, "beta"), "the applications: %r" % apps)
+    ids = {titled(apps, t)["id"] for t in ("alpha", "beta")}
+    inst = ask_apps(srv)["tightvnc.instance"]
+    text = "copied once, pasted every fifth time"
+    owner = clip_own(srv.env(), helper, "CLIPBOARD", text)
+    rid = [100]
+
+    def cycle(what, clipboard):
+        """A reload with no client, then a client that sees both windows (and pastes), closes, and is
+        closed: the reload's load number, and the heap in use the core said after it."""
+        since = log_size(srv)
+        line = reload(srv)
+        expect("xpra: relay reloaded" in line, "%s: %r" % (what, line))
+        heap = wait_log(srv, since, "xpra: heap in use ", 5)
+        expect(heap, "%s: no heap line after the reload: %s" % (what, srv.tail(4)))
+        # windows not mapped, so no draws: it sends nothing once it has shut its end down
+        c = srv.client(automap=False)
+        if clipboard:
+            c.attach(clipboard={"enabled": True, "selections": ["CLIPBOARD", "PRIMARY"]})
+        else:
+            c.attach()
+        got = wait_for(lambda: c.pump(0.2) and {w.metadata.get("tightvnc.app") for w in c.windows.values()} == ids, 5)
+        expect(got and c.server.get("tightvnc.instance") == inst,
+               "%s: windows %r, instance %r (was %r)" % (what, list(c.windows.values()),
+                                                         c.server.get("tightvnc.instance"), inst))
+        if clipboard:
+            rid[0] += 1
+            pasted = clip_paste(c, rid[0], "CLIPBOARD")
+            expect(pasted == text.encode(), "%s: pasted %r" % (what, pasted))
+        # the client says it is done; the relay's answer is the end of file
+        c.sock.shutdown(socket.SHUT_WR)
+        expect(c.pump(5, lambda c: c.closed), "%s: the relay did not close the client" % what)
+        c.close()
+        return reload_load(line), int(heap.rsplit(" ", 1)[1])
+
+    try:
+        # the third one makes the clipboard window, which the others adopt
+        for i in range(3):
+            cycle("warm-up %d" % (i + 1), i == 2)
+        fds, kids = fd_count(srv), root_children(srv)
+        first = relay_maps(srv)
+        expect(len(first) == 1, "mapped after the warm-up: %r" % first)
+        loads, heaps = [], []
+        for n in range(1, 31):
+            if n % 2 == 0:
+                relay_copy(built_relay(ctx), path)
+            k, heap = cycle("cycle %d" % n, n % 5 == 0)
+            loads.append(k)
+            heaps.append(heap)
+        expect(loads == list(range(loads[0], loads[0] + 30)), "load numbers: %r" % loads)
+        expect(wait_for(lambda: fd_count(srv) == fds, 2), "fds: %d after the warm-up, %d after thirty reloads" %
+               (fds, fd_count(srv)))
+        expect(relay_maps(srv) == {"/memfd:xpra-relay-%d" % loads[-1]}, "mapped: %r" % relay_maps(srv))
+        expect(root_children(srv) == kids, "the root's children: %d after the warm-up, %d after thirty reloads" %
+               (len(kids), len(root_children(srv))))
+        expect(heaps[29] - heaps[9] <= 4096, "the heap in use grew by %d bytes from the tenth reload to the "
+               "thirtieth: %r" % (heaps[29] - heaps[9], heaps))
+        expect(owner.poll() is None, "the program that copied has gone")
+    finally:
+        if owner.poll() is None:
+            owner.terminate()
+            owner.wait(5)
+
+
+def reload_refused(srv, c, x, info0, inst, fds, maps, line, why, what):
+    """After a reload that had to fail: it failed for this reason, and nothing changed."""
+    expect("xpra: reload failed: " in line and why in line, "%s: %r, not %r" % (what, line, why))
+    c.pump(1)
+    expect(not c.closed and c.disconnected is None, "%s: the client attached was let go of: %r" % (what, c.disconnected))
+    title = "made after %s" % what
+    x.window(title, 40 + 10 * (len(c.windows) % 40), 700, 60, 30)
+    expect(wait_window(c, title), "%s: a new window did not reach the client" % what)
+    info = relay_info(srv)
+    expect(info["tightvnc.relay.load"] == 1 and info["tightvnc.relay.file"] == info0["tightvnc.relay.file"],
+           "%s: the relay is now %r, it was %r" % (what, info, info0))
+    expect(ask_apps(srv)["tightvnc.instance"] == inst, "%s: another instance" % what)
+    expect(wait_for(lambda: fd_count(srv) == fds, 2), "%s: %d fds, %d before" % (what, fd_count(srv), fds))
+    expect(relay_maps(srv) == maps, "%s: mapped %r, before %r" % (what, relay_maps(srv), maps))
+
+
+def test_reload_bad_file(start, ctx):
+    """a relay file that may not be loaded is refused at a reload, saying why, before the old relay is touched"""
+    relay = built_relay(ctx)
+    m = private_dir(os.path.join(ctx.dir, "m"))
+    path = relay_copy(relay, os.path.join(m, "relay.so"))
+    real = os.path.realpath(path)
+    srv = start(args=["-xpramodule", path])
+    x = XConn(srv)
+    try:
+        c = srv.client()
+        c.attach()
+        info0, inst = relay_info(srv), ask_apps(srv)["tightvnc.instance"]
+        fds, maps = fd_count(srv), relay_maps(srv)
+
+        def put(data):
+            with open(path + ".tmp", "wb") as f:
+                f.write(data)
+            os.chmod(path + ".tmp", 0o644)
+            os.rename(path + ".tmp", path)
+
+        def fifo():
+            os.unlink(path)
+            os.mkfifo(path, 0o644)
+
+        cases = [("not ELF", lambda: put(b"not an ELF\n" * 500), "%s is not a shared object for this machine" % real),
+                 ("its first 4096 bytes", lambda: put(open(relay, "rb").read(4096)),
+                  "%s is not a well-formed shared object" % real),
+                 ("removed", lambda: os.unlink(path), "%s: No such file or directory" % path),
+                 ("a FIFO", fifo, "%s is not a regular file" % real)]
+        if os.geteuid() != 0:
+            cases.append(("mode 000", lambda: os.chmod(path, 0), "%s: Permission denied" % real))
+        cases.append(("writable by others", lambda: os.chmod(path, 0o646), "%s can be written by others" % real))
+        gid = os.stat(ctx.xvnc).st_gid
+        others = [g for g in os.getgroups() if g != gid]
+        if others:
+            def group():
+                os.chown(path, -1, others[0])
+                os.chmod(path, 0o664)
+            cases.append(("writable by another group", group, "%s can be written by group %s, and the X server cannot"
+                          % (real, grp.getgrgid(others[0]).gr_name)))
+        if os.geteuid() == 0:
+            nobody = __import__("pwd").getpwnam("nobody").pw_uid
+            cases.append(("nobody's", lambda: os.chown(path, nobody, -1), "%s belongs to uid %d" % (real, nobody)))
+        if "libasan" not in " ".join(needed(ctx.xvnc)):
+            try:
+                asan = relay_stub(ctx, 10, ["-fsanitize=address"])
+                lib = next(n for n in needed(asan) if n.startswith("libasan"))
+                cases.append(("an AddressSanitizer relay", lambda: relay_copy(asan, path),
+                              "%s needs %s, which this X server does not use" % (real, lib)))
+            except Skip:
+                pass
+        cases += [("in a directory of mode 0777", lambda: os.chmod(m, 0o777),
+                   "the directory %s can be written by others" % os.path.realpath(m)),
+                  ("in a directory of mode 1777", lambda: os.chmod(m, 0o1777),
+                   "the directory %s can be written by others" % os.path.realpath(m))]
+        for what, spoil, why in cases:
+            spoil()
+            try:
+                line = reload(srv)
+            finally:
+                os.chmod(m, 0o755)
+                if os.path.lexists(path) and not os.path.isfile(path):
+                    os.unlink(path)
+                relay_copy(relay, path)
+            reload_refused(srv, c, x, info0, inst, fds, maps, line, why, what)
+
+        # a link to a good relay elsewhere: followed, as it is at the reload
+        elsewhere = private_dir(os.path.join(ctx.dir, "elsewhere"))
+        target = relay_copy(relay, os.path.join(elsewhere, "relay.so"))
+        os.unlink(path)
+        os.symlink(target, path)
+        line = reload(srv)
+        st = os.stat(target)
+        expect("xpra: relay reloaded from %s (" % os.path.realpath(target) in line, "through a link: %r" % line)
+        expect(relay_info(srv)["tightvnc.relay.file"] == "%d:%d" % (st.st_dev, st.st_ino),
+               "through a link: %r, the target is %d:%d" % (relay_info(srv), st.st_dev, st.st_ino))
+        expect(c.pump(5, lambda c: c.closed) and c.disconnected == "server upgrade", "through a link: the client "
+               "attached was told %r" % c.disconnected)
+        # and a good file in its place: what the server has is carried on
+        c2 = srv.client()
+        c2.attach()
+        before = {w.title(): w.metadata.get("tightvnc.app") for w in c2.windows.values()}
+        relay_copy(relay, path)
+        line = reload(srv)
+        expect("xpra: relay reloaded from %s (" % real in line, "a good file again: %r" % line)
+        c3 = srv.client()
+        c3.attach()
+        after = {w.title(): w.metadata.get("tightvnc.app") for w in c3.windows.values()}
+        expect(after == before and len(before) == len(cases) and c3.server["tightvnc.instance"] == inst,
+               "after the last reload: %r, before %r" % (after, before))
+    finally:
+        close_x(srv, x)
+
+
+def test_reload_abi(start, ctx):
+    """relays that fail a check of their descriptor are refused at a reload, each saying why; nothing leaks"""
+    stubs = {mode: relay_stub(ctx, mode) for mode in range(1, 15)}
+    path = relay_copy(built_relay(ctx), os.path.join(ctx.dir, "relay.so"))
+    srv = start(args=["-xpramodule", path], env={"TIGHTVNC_TEST_XPRA_HEAP": "1"})
+    whys = {1: "has no xpraRelayEntry", 2: "not an Xpra relay (magic 0x00000000)",
+            3: "relay interface 999, this server has 1", 4: "relay structure sizes differ",
+            5: "layout differs at ", 6: "layout table of ", 7: "header digest 0000, this server has ",
+            8: "xpraRelayEntry returned nothing", 9: "the relay's checkFds is missing or not its own",
+            10: "stub: refused", 11: "undefined symbol: xpraNoSuchServerFunction",
+            12: "the relay's layout table is not its own", 13: "the relay's header digest is not its own",
+            14: "the relay does not say its build from its own memory"}
+    # the eighth entry of the layout table, which mode 5 spoils
+    entry = None
+    if tree_server(ctx):
+        with open(os.path.join(WIRE_SRC, "xpra_abi.h")) as f:
+            body = f.read().split("#define XPRA_ABI_LIST(X)", 1)[1]
+        entry = re.findall(r'X\("([^"]+)"', body)[7]
+    x = XConn(srv)
+    try:
+        c = srv.client()
+        c.attach()
+        info0, inst = relay_info(srv), ask_apps(srv)["tightvnc.instance"]
+        fds, maps = fd_count(srv), relay_maps(srv)
+        for mode in range(1, 15):
+            relay_copy(stubs[mode], path)
+            line = reload(srv)
+            reload_refused(srv, c, x, info0, inst, fds, maps, line, whys[mode], "stub mode %d" % mode)
+            if mode == 5:
+                m = re.search(r"layout differs at (.+): server (\d+), relay (\d+): restart the server", line)
+                expect(m and int(m.group(3)) == int(m.group(2)) + 1 and (entry is None or m.group(1) == entry),
+                       "mode 5: %r (the eighth entry is %r)" % (line, entry))
+        # a prepare that fails, over and over: nothing kept, nothing leaked
+        relay_copy(stubs[10], path)
+        heaps = []
+        for n in range(20):
+            since = log_size(srv)
+            line = reload(srv)
+            expect("xpra: reload failed: stub: refused" in line, "mode 10, time %d: %r" % (n + 1, line))
+            expect(wait_log(srv, since, "xpra: heap in use ", 5), "mode 10, time %d: no heap line" % (n + 1))
+            heaps.append(heap_in_use(srv, since))
+        expect(wait_for(lambda: fd_count(srv) == fds, 2) and relay_maps(srv) == maps,
+               "after twenty failed prepares: %d fds (%d before), mapped %r" % (fd_count(srv), fds, relay_maps(srv)))
+        expect(heaps[19] - heaps[4] <= 4096, "the heap in use grew by %d bytes from the fifth failed prepare to the "
+               "twentieth: %r" % (heaps[19] - heaps[4], heaps))
+        reload_refused(srv, c, x, info0, inst, fds, maps, line, whys[10], "mode 10, twenty times")
+    finally:
+        close_x(srv, x)
+
+
+def test_reload_activity(start, ctx):
+    """reloads while windows change, RFB is busy and a viewer reads slowly: pixels right, no viewer dropped"""
+    need("xterm", "xclock")
+    srv = start()
+    srv.run("xterm", "-geometry", "80x24+50+50", "-e", sys.executable, "-c", stress_script(7))
+    srv.run("xclock", "-update", "1", "-geometry", "120x120+800+40", "-name", "tclock")
+    v = RfbPump(srv.rfb_port)
+    v2 = None
+    try:
+        c = srv.client()
+        c.attach()
+        u0 = v.updates
+        for i in range(5):
+            if i == 2:
+                # a terminal the size of the screen, full of text, being sent to a client as it reloads
+                srv.run("xterm", "-fn", "6x13", "-geometry", "228x73+0+0", "-e", "sh", "-c",
+                        "for i in $(seq 1 3000); do echo \"line $i of a terminal full of text: "
+                        "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789\"; done; sleep 60")
+                time.sleep(2.0)
+                c = srv.client()
+                c.hello()
+                expect(c.pump(10, lambda c: any(p[0] == "draw" for p in c.packets)), "no draw for the new client")
+            line = reload(srv)
+            expect("xpra: relay reloaded" in line, "reload %d: %r" % (i + 1, line))
+            try:
+                c.pump(15, lambda c: c.closed)
+            except ValueError as e:
+                raise AssertionError("reload %d: the client attached was sent %s" % (i + 1, e))
+            expect(c.closed and c.disconnected == "server upgrade" and c.packets[-1] == ["disconnect", "server upgrade"],
+                   "reload %d: the client attached was told %r, last %r" % (i + 1, c.disconnected, c.packets[-1:]))
+            c = srv.client()
+            c.attach()
+            # not the clock, which ticks; once the big terminal is there, it alone (it covers the rest)
+            wins = [w for w in c.windows.values() if "XClock" not in w.metadata.get("class-instance", [])]
+            if i >= 2:
+                wins = [max(wins, key=lambda w: w.w * w.h)]
+            pixels_agree(srv, c, wins)
+            time.sleep(0.5)
+        expect(not v.closed and v.updates > u0, "the VNC viewer: %d updates before, %d after%s" %
+               (u0, v.updates, ", closed" if v.closed else ""))
+        c.close()
+
+        # a viewer that does not read: the server waits on it, writing; the signal must not break that write
+        srv.run("xterm", "-geometry", "80x24+50+400", "-e", sys.executable, "-c", stress_script(8, 20000))
+        time.sleep(0.5)
+        v2 = RfbViewer(srv.rfb_port, rcvbuf=65536)
+        time.sleep(1.0)
+        since = log_size(srv)
+        os.kill(srv.proc.pid, signal.SIGUSR2)
+        time.sleep(1.0)
+        v2.pump(4.0)
+        expect(not v2.closed and v2.updates >= 2, "the slow viewer: %d updates%s: %s" %
+               (v2.updates, ", dropped" if v2.closed else "", srv.tail(5)))
+        expect(wait_log(srv, since, "xpra: relay reloaded", 10), "no reload after the slow viewer read: %s" % srv.tail())
+        n = v.updates
+        expect(wait_for(lambda: v.updates > n, 5) and not v.closed, "the first VNC viewer stopped: %d" % v.updates)
+    finally:
+        v.close()
+        if v2:
+            v2.close()
+
+
+def test_reload_clipboard(start, ctx):
+    """the clipboard across reloads: tokens again, waiting pastes answered, a transfer cut off, the window kept"""
+    helper = clip_helper(ctx)
+    srv = start()
+    env = srv.env()
+    clip = {"enabled": True, "selections": ["CLIPBOARD", "PRIMARY"]}
+    owners = []
+    owner = XConn(srv)
+    try:
+        # (1) a program's copy: a client attached after the reload is told, and can paste it
+        text = "copied before the reload"
+        owners.append(clip_own(env, helper, "CLIPBOARD", text))
+        c = srv.client()
+        c.attach(clipboard=clip)
+        expect(c.pump(5, lambda c: last(c, "clipboard-token", lambda p: p[1] == "CLIPBOARD")), "(1) no token")
+        reload(srv)
+        expect(c.pump(5, lambda c: c.closed) and c.disconnected == "server upgrade", "(1) %r" % c.disconnected)
+        c = srv.client()
+        c.attach(clipboard=clip)
+        expect(last(c, "clipboard-token", lambda p: p[1] == "CLIPBOARD"), "(1) no token at the attach")
+        expect(clip_paste(c, 1, "CLIPBOARD") == text.encode(), "(1) the paste")
+
+        # (2) the client's copy, and a paste waiting on it: the reload answers it, with nothing
+        c.send("clipboard-token", "CLIPBOARD")
+        expect(wait_for(lambda: owners[0].poll() is not None, 5), "(2) the program kept the clipboard")
+        kids = root_children(srv)
+        paste = clip_get(env, helper, "CLIPBOARD", wait=False)
+        expect(c.pump(5, lambda c: last(c, "clipboard-request", lambda p: p[2] == "CLIPBOARD")), "(2) no request")
+        reload(srv)
+        t0 = time.monotonic()
+        try:
+            paste.wait(2)
+        except subprocess.TimeoutExpired:
+            pass
+        expect(paste.returncode == 1, "(2) the waiting paste: status %r after %.1f s" %
+               (paste.poll(), time.monotonic() - t0))
+        t0 = time.monotonic()
+        status, out = clip_get(env, helper, "CLIPBOARD")
+        expect(status == 1 and time.monotonic() - t0 < 1, "(2) a paste after the reload: status %r after %.1f s" %
+               (status, time.monotonic() - t0))
+        expect(root_children(srv) == kids, "(2) the root's children changed")
+
+        # (3) a transfer in parts (INCR) cut off by a reload: the owner writes its next part to the
+        # relay's window after it, as an owner does, and nothing breaks
+        owner.record_errors()
+        big = bytes(random.Random(3).choice(b"abcdefghij\n") for _ in range(2 * 1024 * 1024))
+        owin = owner.window("incr owner", 1000, 700, 100, 50)
+        owner.own("PRIMARY", owin)
+        owner.events()
+        c = srv.client()
+        c.attach(clipboard=clip)
+        c.send("clipboard-request", 3, "PRIMARY", "UTF8_STRING")
+        req = None
+        end = time.monotonic() + 5
+        while not req and time.monotonic() < end:
+            c.pump(0.05)
+            req = next((ev.xselectionrequest for ev in owner.events() if ev.type == SELECTION_REQUEST), None)
+        expect(req, "(3) the owner was not asked")
+        wid, prop = req.requestor, req.property
+        size = (ctypes.c_ulong * 1)(len(big))
+        owner.x.XChangeProperty(owner.dpy, wid, prop, owner.atom("INCR"), 32, 0, size, 1)
+        owner.x.XSelectInput(owner.dpy, wid, 1 << 22)            # PropertyChangeMask
+        reply = XEvent()
+        reply.xselection.type = SELECTION_NOTIFY
+        reply.xselection.requestor = wid
+        reply.xselection.selection = req.selection
+        reply.xselection.target = req.target
+        reply.xselection.property = prop
+        reply.xselection.time = req.time
+        owner.x.XSendEvent(owner.dpy, wid, 0, 0, ctypes.byref(reply))
+        owner.sync()
+        sent = 0
+
+        def taken():
+            """Packets until the relay has taken what is on its window (deleted it)."""
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                c.pump(0.02)
+                if any(ev.type == PROPERTY_NOTIFY and ev.xproperty.window == wid and ev.xproperty.atom == prop and
+                       ev.xproperty.state == PROPERTY_DELETE for ev in owner.events()):
+                    return True
+            return False
+
+        for _ in range(4):
+            expect(taken(), "(3) the relay did not take part %d" % (sent // 65536))
+            part = big[sent:sent + 65536]
+            owner.x.XChangeProperty(owner.dpy, wid, prop, owner.atom("UTF8_STRING"), 8, 0, part, len(part))
+            owner.sync()
+            sent += len(part)
+        expect(taken(), "(3) the relay did not take the fourth part")
+        # the next part is due: the reload comes first
+        reload(srv)
+        part = big[sent:sent + 65536]
+        owner.x.XChangeProperty(owner.dpy, wid, prop, owner.atom("UTF8_STRING"), 8, 0, part, len(part))
+        owner.sync()
+        c.pump(1)
+        expect(srv.alive(), "(3) the server died: " + srv.tail())
+        expect(not owner.errors(), "(3) the owner's part after the reload: X errors %r (%d is BadWindow)" %
+               (owner.errors(), BAD_WINDOW))
+        owners.append(clip_own(env, helper, "PRIMARY", big, 65536, ctx.dir))
+        c = srv.client()
+        c.attach(clipboard=clip)
+        got = clip_paste(c, 4, "PRIMARY", seconds=15)
+        expect(got == big, "(3) a paste after the reload: %d bytes of %d" % (len(got or b""), len(big)))
+
+        # (4) the relay's window destroyed under it: a new one, kept by the next relay
+        text = "copied for a round trip"
+        owners.append(clip_own(env, helper, "CLIPBOARD", text))
+        wins = owner.server_input_only()
+        expect(len(wins) == 1, "(4) the relay's window: %r" % wins)
+        kids = root_children(srv)
+        owner.destroy_window(wins[0])
+        expect(len(root_children(srv)) == len(kids) - 1, "(4) the window was not destroyed")
+        c = srv.client()
+        c.attach(clipboard=clip)
+        expect(clip_paste(c, 5, "CLIPBOARD") == text.encode(), "(4) the first round trip")
+        expect(len(root_children(srv)) == len(kids), "(4) no new window for the round trip")
+        kids = root_children(srv)
+        reload(srv)
+        expect(root_children(srv) == kids, "(4) the reload changed the root's children")
+        c = srv.client()
+        c.attach(clipboard=clip)
+        expect(clip_paste(c, 6, "CLIPBOARD") == text.encode(), "(4) the round trip after the reload")
+        expect(root_children(srv) == kids, "(4) the new relay made another window")
+        expect(owners[-1].poll() is None, "(4) the program that copied has gone")
+    finally:
+        owner.record_errors(False)
+        close_x(srv, owner)
+        for p in owners:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(5)
+
+
+def test_reload_keys(start, ctx):
+    """what the client attached held down is let go of at a reload"""
+    need("xterm")
+    srv = start()
+    out = os.path.join(ctx.dir, "typed.txt")
+    term = srv.run("xterm", "-geometry", "80x24+40+40", "-e", "sh", "-c", "cat > '%s'" % out)
+    x = XConn(srv)
+    try:
+        c = srv.client()
+        c.attach()
+        win = wait_for(lambda: c.pump(0.2) and c.find(cls="XTerm"), 5)
+        expect(win, "no xterm window")
+        c.focus(win)
+        c.pointer(win, 50, 50)
+        c.key(win, 0xffe1, True, "Shift_L")
+        c.button(win, 1, True, 50, 50)
+        expect(wait_for(lambda: c.pump(0.1) and x.keymap() and x.pointer_buttons() == 1, 5),
+               "the client's Shift and button 1 are not down: keys %r, buttons %r" % (x.keymap(), x.pointer_buttons()))
+        reload(srv)
+        expect(wait_for(lambda: not x.keymap() and x.pointer_buttons() == 0, 3),
+               "after the reload: keys %r down, buttons %r" % (x.keymap(), x.pointer_buttons()))
+        c2 = srv.client()
+        c2.attach()
+        win = c2.find(cls="XTerm")
+        expect(win, "no xterm window after the reload")
+        c2.focus(win)
+        c2.pointer(win, 50, 50)
+        c2.type(win, "a\n\x04")
+        wait_for(lambda: c2.pump(0.2) and term.poll() is not None, 8)
+        got = open(out).read() if os.path.exists(out) else None
+        expect(term.poll() is not None and got == "a\n", "typed after the reload: %r" % got)
+    finally:
+        close_x(srv, x)
+
+
+def test_reload_reset(start, ctx):
+    """reloads and server resets, in either order and at once: the callback, the timer and the window are right"""
+    helper = clip_helper(ctx)
+    exe = appwin_helper(ctx)
+    srv = start()
+    clip = {"enabled": True, "selections": ["CLIPBOARD", "PRIMARY"]}
+    owners = []
+
+    def versions():
+        return sum("Xvnc version " in line for line in log_lines(srv))
+
+    def ui():
+        """A client attached: its timer is armed (a round every 250 ms)."""
+        c = srv.client()
+        c.attach(clipboard=clip)
+        return c
+
+    def reset():
+        n = versions()
+        os.kill(srv.proc.pid, signal.SIGHUP)
+        expect(wait_for(lambda: versions() == n + 1, 10), "no reset after SIGHUP: %s" % srv.tail())
+
+    try:
+        srv.run(exe, "alpha", "--at", "40,40")
+        srv.run("xclock", "-geometry", "120x120+800+40")
+        apps = wait_apps(srv, lambda apps: len(apps) == 2)
+        expect(len(apps) == 2, "the applications: %r" % apps)
+        top = max(a["id"] for a in apps)
+        owners.append(clip_own(srv.env(), helper, "CLIPBOARD", "before the reset"))
+        c = ui()
+        expect(clip_paste(c, 1, "CLIPBOARD") == b"before the reset", "the paste before the reset")
+
+        # (A) a reload, a client, then a reset under it
+        reload(srv)
+        expect(c.pump(5, lambda c: c.closed) and c.disconnected == "server upgrade", "(A) %r" % c.disconnected)
+        c2 = ui()
+        wids = set(c2.windows)
+        expect(len(wids) == 2, "(A) the windows: %r" % list(c2.windows.values()))
+        reset()
+        expect(c2.pump(5, lambda c: {p[1] for p in c.packets if p[0] == "lost-window"} >= wids),
+               "(A) at the reset the client was not told every window went: %r" % list(c2.windows.values()))
+        gamma = srv.run(exe, "gamma", "--at", "40,300")
+        expect(wait_window(c2, "gamma", 8), "(A) a program after the reset was not shown")
+        g = titled(wait_apps(srv, lambda apps: titled(apps, "gamma")), "gamma")
+        expect(g and g["pid"] == gamma.pid and g["id"] > top, "(A) gamma: %r (ids up to %d before)" % (g, top))
+        expect(not c2.closed and c2.disconnected is None, "(A) the client was let go of at the reset")
+        owners.append(clip_own(srv.env(), helper, "CLIPBOARD", "after the reset"))
+        expect(clip_paste(c2, 2, "CLIPBOARD") == b"after the reset", "(A) the paste after the reset")
+        x = XConn(srv)
+        wins = x.server_input_only()
+        x.close()
+        expect(len(wins) == 1, "(A) the relay's windows after the reset: %r" % wins)
+
+        # (B) a reset, then a reload, then two programs one after the other
+        reset()
+        reload(srv)
+        expect(c2.pump(5, lambda c: c.closed) and c2.disconnected == "server upgrade", "(B) %r" % c2.disconnected)
+        c3 = ui()
+        srv.run(exe, "one", "--at", "40,40")
+        one = titled(wait_apps(srv, lambda apps: titled(apps, "one")), "one")
+        srv.run(exe, "two", "--at", "400,40")
+        two = titled(wait_apps(srv, lambda apps: titled(apps, "two")), "two")
+        expect(one and two and two["id"] == one["id"] + 1, "(B) the two programs: %r and %r" % (one, two))
+
+        # (C) SIGUSR2 and SIGHUP at once
+        since, n = log_size(srv), versions()
+        os.kill(srv.proc.pid, signal.SIGUSR2)
+        os.kill(srv.proc.pid, signal.SIGHUP)
+
+        def reloads():
+            return [line for line in log_lines(srv, since) if "xpra: relay reloaded" in line or "reload failed" in line]
+
+        expect(wait_for(lambda: len(reloads()) >= 1 and versions() >= n + 1, 10), "(C) %s" % srv.tail())
+        time.sleep(1.0)
+        expect(len(reloads()) == 1 and versions() == n + 1,
+               "(C) %d reload lines and %d resets: %s" % (len(reloads()), versions() - n, srv.tail()))
+        expect(c3.pump(5, lambda c: c.closed) and c3.disconnected == "server upgrade", "(C) %r" % c3.disconnected)
+        srv.run(exe, "delta", "--at", "40,40")
+        wait_apps(srv, lambda apps: titled(apps, "delta"))
+        c4 = srv.client()
+        c4.attach()
+        expect(window_titled(c4, "delta"), "(C) a client afterwards: %r" % list(c4.windows.values()))
+    finally:
+        for p in owners:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(5)
+
+
+def test_reload_grab(start, ctx):
+    """a reload waits while a client has grabbed the server, says so once, and runs at the ungrab"""
+    need("xdpyinfo")
+    srv = start()
+    x = XConn(srv)
+    answers = True
+    try:
+        c = srv.client()
+        c.attach()
+        since = log_size(srv)
+        x.grab_server()
+        os.kill(srv.proc.pid, signal.SIGUSR2)
+        c.pump(1.0)
+        lines = log_lines(srv, since)
+        deferred = [line for line in lines if "xpra: reload deferred: a client has grabbed the server" in line]
+        expect(len(deferred) == 1, "while grabbed the log says: %r" % lines)
+        expect(not c.closed and c.disconnected is None, "the reload ran during the grab: %r" % c.disconnected)
+        expect(not any("xpra: relay reloaded" in line for line in lines), "the reload ran during the grab")
+        x.ungrab_server()
+        expect(wait_log(srv, since, "xpra: relay reloaded", 5), "no reload after the ungrab: %s" % srv.tail())
+        expect(c.pump(5, lambda c: c.closed) and c.disconnected == "server upgrade", "the client: %r" % c.disconnected)
+        t0 = cpu_s(srv)
+        time.sleep(2.0)
+        used = cpu_s(srv) - t0
+        answers = xdpyinfo_answers(srv, 5)
+        wrong = []
+        if used >= 0.5:
+            wrong.append("used %.2f s of CPU in 2 s" % used)
+        if not answers:
+            wrong.append("did not answer xdpyinfo within 5 s")
+        expect(not wrong, "after the reload the server " + " and ".join(wrong))
+    finally:
+        # XCloseDisplay waits for an answer: see test_xpra_close_during_grab
+        if answers:
+            x.close()
+
+
+def test_reload_no_xpra(start, ctx):
+    """without -xpra, SIGUSR2 is caught and said to be ignored; -xpramodule alone loads nothing"""
+    need("xclock", "xdpyinfo")
+    srv = start(xpra=False, args=["-xpramodule", "/nonexistent"])
+    clock = srv.run("xclock", "-geometry", "100x100+10+10")
+    time.sleep(1.0)
+    log = "".join(line + "\n" for line in log_lines(srv))
+    expect("xpra: -xpramodule is ignored" in log and "relay loaded" not in log, "the log: %s" % srv.tail())
+    with open("/proc/%d/status" % srv.proc.pid) as f:
+        caught = next(int(line.split()[1], 16) for line in f if line.startswith("SigCgt:"))
+    expect(caught & 0x800, "SIGUSR2 is not caught: SigCgt %x" % caught)
+    since = log_size(srv)
+    os.kill(srv.proc.pid, signal.SIGUSR2)
+    expect(wait_log(srv, since, "xpra: reload ignored: this server was started without -xpra", 5),
+           "after SIGUSR2: %s" % srv.tail())
+    expect(srv.alive() and clock.poll() is None, "the server or xclock died of SIGUSR2")
+    expect(xdpyinfo_answers(srv, 5), "after SIGUSR2 the server does not answer xdpyinfo")
+
+
+def test_reload_burst(start, ctx):
+    """ten SIGUSR2 at once: one reload after another, never one inside another"""
+    exe = appwin_helper(ctx)
+    srv = start()
+    srv.run(exe, "alpha", "--at", "40,40")
+    a = titled(wait_apps(srv, lambda apps: titled(apps, "alpha")), "alpha")
+    expect(a, "alpha did not start")
+    inst = ask_apps(srv)["tightvnc.instance"]
+    c = srv.client()
+    c.attach()
+    since = log_size(srv)
+    for _ in range(10):
+        os.kill(srv.proc.pid, signal.SIGUSR2)
+
+    def kinds():
+        return ["requested" if "xpra: reload requested" in line else "reloaded"
+                for line in log_lines(srv, since) if "xpra: reload requested" in line or "xpra: relay reloaded" in line]
+
+    expect(wait_for(lambda: kinds() and kinds().count("requested") == kinds().count("reloaded"), 10),
+           "the reloads did not end: %s" % srv.tail())
+    time.sleep(1.0)
+    got = kinds()
+    expect(got == ["requested", "reloaded"] * (len(got) // 2) and 1 <= len(got) // 2 <= 10,
+           "the log: %r" % got)
+    c2 = srv.client()
+    c2.attach()
+    w = window_titled(c2, "alpha")
+    expect(w and w.metadata.get("tightvnc.app") == a["id"] and c2.server["tightvnc.instance"] == inst,
+           "after the reloads: %r, instance %r" % (w and w.metadata, c2.server.get("tightvnc.instance")))
+
+
+def test_reload_stock(start, ctx):
+    """the xpra program itself, attached at a reload: told "server upgrade", it connects again by itself"""
+    need("xpra", "Xvfb", "xwininfo", "xclock")
+    srv = start()
+    srv.run("xclock", "-name", "stockclock")
+    disp = free_display()
+    env = dict(os.environ, DISPLAY=":%d" % disp)
+    env.pop("XAUTHORITY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    vfb = subprocess.Popen(["Xvfb", ":%d" % disp, "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log = open(os.path.join(ctx.dir, "xpra-client.log"), "wb")
+    client = None
+    try:
+        expect(wait_for(lambda: os.path.exists("/tmp/.X11-unix/X%d" % disp), 8), "Xvfb did not start")
+        client = subprocess.Popen(
+            ["xpra", "attach", "tcp://127.0.0.1:%d/" % srv.xpra_port, "--opengl=no", "--mmap=no",
+             "--notifications=no", "--audio=no", "--tray=no", "--splash=no", "--webcam=no",
+             "--printing=no", "--file-transfer=no", "--mdns=no", "--headerbar=no",
+             "--remote-logging=no"],
+            env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True)
+
+        def shown():
+            r = subprocess.run(["xwininfo", "-root", "-tree"], env=env, capture_output=True, text=True)
+            return "stockclock" in r.stdout or '"xclock' in r.stdout
+
+        def client_log():
+            log.flush()
+            return open(log.name, errors="replace").read()
+
+        expect(wait_for(shown, 30, 0.5), "the xpra client did not show the window: " + client_log()[-600:])
+        since = log_size(srv)
+        line = reload(srv)
+        expect("xpra: relay reloaded" in line, "the reload: %r" % line)
+        expect(wait_for(lambda: "UPGRADE, reconnecting" in client_log(), 15, 0.2),
+               "the xpra client did not take it for an upgrade: " + client_log()[-600:])
+        expect(wait_log(srv, since, " attached", 30), "the xpra client did not attach again: " + srv.tail())
+        expect(wait_for(shown, 30, 0.5), "the window did not come back: " + client_log()[-600:])
+        expect(client.poll() is None, "the xpra client exited: " + client_log()[-600:])
+    finally:
+        if client and client.poll() is None:
+            os.killpg(client.pid, signal.SIGTERM)
+            try:
+                client.wait(8)
+            except subprocess.TimeoutExpired:
+                os.killpg(client.pid, signal.SIGKILL)
+        vfb.terminate()
+        vfb.wait(5)
+        log.close()
+
+
+def test_reload_connections(start, ctx):
+    """connections before their hello go on with the new relay; requests during reloads are all answered"""
+    exe = appwin_helper(ctx)
+    srv = start()
+    srv.run(exe, "alpha", "--at", "40,40")
+    a = titled(wait_apps(srv, lambda apps: titled(apps, "alpha")), "alpha")
+    expect(a, "alpha did not start")
+
+    # (a) half a hello, read by the old relay; the rest after the reload
+    caps = {"version": "6.5", "rencodeplus": True, "encoders": ["rencodeplus"], "compressors": ["lz4", "none"],
+            "lz4": {"": True}, "client_type": "tightvnc tests", "windows": True, "keyboard": True,
+            "desktop_size": [1600, 1200]}
+    hello = frame("hello", caps, compress=True)
+    c = srv.client()
+    c.send_bytes(hello[:len(hello) // 2])
+    time.sleep(0.3)
+    line = reload(srv)
+    expect("carried over: 1," in line, "(a) the reload line: %r" % line)
+    c.send_bytes(hello[len(hello) // 2:])
+    expect(c.pump(10, lambda c: any(p[0] == "startup-complete" for p in c.packets)),
+           "(a) the hello was not answered%s: %s" % (" (closed)" if c.closed else "", srv.tail(5)))
+    c.settle()
+    expect(c.server.get("tightvnc.relay.load") == 2 and window_titled(c, "alpha"),
+           "(a) the hello: load %r, windows %r" % (c.server.get("tightvnc.relay.load"), list(c.windows.values())))
+    c.close()
+
+    # (b) requests all along, across five reloads
+    errors, answered = [], [0]
+    stop = threading.Event()
+
+    def ask():
+        tcp = False
+        while not stop.is_set():
+            try:
+                if ask_apps(srv, tcp=tcp) is None:
+                    errors.append("a request over %s was not answered" % ("TCP" if tcp else "unix"))
+                else:
+                    answered[0] += 1
+            except OSError as e:
+                errors.append("a request over %s: %s" % ("TCP" if tcp else "unix", e))
+            tcp = not tcp
+            time.sleep(0.02)
+
+    t = threading.Thread(target=ask, daemon=True)
+    t.start()
+    try:
+        for _ in range(5):
+            line = reload(srv)
+            expect("xpra: relay reloaded" in line, "(b) %r" % line)
+            time.sleep(0.3)
+    finally:
+        stop.set()
+        t.join(10)
+    expect(not errors and answered[0] >= 20, "(b) %d answered; %s" % (answered[0], "; ".join(errors[:5])))
+
+    # (c) a reload with no connection at all
+    line = reload(srv)
+    expect('told "server upgrade": 0, carried over: 0, drained: 0' in line, "(c) %r" % line)
+    c = srv.client()
+    c.attach()
+    w = window_titled(c, "alpha")
+    expect(w and w.metadata.get("tightvnc.app") == a["id"], "(c) after the reload: %r" % list(c.windows.values()))
+
+
+def test_reload_drain(start, ctx):
+    """clients let go of at a reload get what was queued, then the reason, then the end of file; or a deadline"""
+    need("xterm", "xdpyinfo")
+    srv = start(env={"TIGHTVNC_TEST_XPRA_DRAIN_MS": "800"})
+    srv.run("xterm", "-geometry", "160x50+0+0", "-e", sys.executable, "-c",
+            "import sys, time\n"
+            "i = 0\n"
+            "while True:\n"
+            "    i += 1\n"
+            "    sys.stdout.write('%d %s\\n' % (i, 'output that piles up ' * 6))\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.002)\n")
+    time.sleep(1.0)
+    base = fd_count(srv)
+
+    def piled(tcp):
+        """A client attached that has stopped reading, with the relay's output to it piled up beyond
+        what the kernel holds for the connection (the relay stops adding at 1 MB).  Its draws are not
+        compressed: then they pile up within seconds, over TCP too, where the server's send buffer on
+        loopback starts at more than a megabyte."""
+        c = small_tcp_client(srv) if tcp else srv.client()
+        c.hello(compressors=["none"], lz4=False)
+        expect(c.pump(10, lambda c: any(p[0] == "startup-complete" for p in c.packets) and c.find(cls="XTerm")),
+               "no xterm window")
+        time.sleep(3.0)
+        return c
+
+    # (a) one that never reads: closed at the deadline
+    c = piled(False)
+    since = log_size(srv)
+    line = reload(srv)
+    expect("xpra: relay reloaded" in line, "(a) %r" % line)
+    t0 = time.monotonic()
+    expect(xdpyinfo_answers(srv, 5), "(a) the server does not answer xdpyinfo while it drains")
+    expect(wait_log(srv, since, "xpra: gave up writing to ", 5), "(a) no deadline: %s" % srv.tail())
+    expect(wait_for(lambda: fd_count(srv) == base, 2), "(a) fds: %d, %d before" % (fd_count(srv), base))
+    expect(time.monotonic() - t0 < 0.8 + 2 + 1, "(a) closed late")
+    c.close()
+
+    # (b) one that sends a ping at the reload, then reads: all of it, the reason last, the end of file
+    d = piled(True)
+    line = reload(srv)
+    d.send("ping", int(time.time() * 1000))
+    time.sleep(0.3)
+    packets, how, left = read_to_end(d, 5)
+    expect(how == "eof" and not left, "(b) the connection ended with %s; left over: %s" % (how, left or "nothing"))
+    expect(packets and packets[-1] == ["disconnect", "server upgrade"],
+           "(b) %d packets, the last %r" % (len(packets), packets[-1:]))
+    d.close()
+
+    # (c) one that writes all along and never reads: closed at the deadline all the same, and the
+    # server answers meanwhile
+    e = piled(True)
+    pings = b"".join(frame("ping", 1000 + i) for i in range(1, 60000))[:1 << 20]
+    ended = []
+
+    def write():
+        try:
+            while True:
+                e.sock.sendall(pings)
+        except OSError as err:
+            ended.append((time.monotonic(), err))
+
+    e.sock.settimeout(10)
+    since = log_size(srv)
+    os.kill(srv.proc.pid, signal.SIGUSR2)
+    expect(wait_log(srv, since, "xpra: relay reloaded", 10), "(c) no reload: %s" % srv.tail())
+    t0 = time.monotonic()
+    t = threading.Thread(target=write, daemon=True)
+    t.start()
+    slow = []
+    while not ended and time.monotonic() - t0 < 5:
+        t1 = time.monotonic()
+        if not xdpyinfo_answers(srv, 1.0):
+            slow.append(round(t1 - t0, 2))
+    t.join(5)
+    expect(ended and ended[0][0] - t0 < 1.3, "(c) the client was closed %s" %
+           ("after %.2f s (%s)" % (ended[0][0] - t0, ended[0][1]) if ended else "not at all"))
+    expect(not slow, "(c) xdpyinfo did not answer within 1 s at %s s" % slow)
+    expect(wait_log(srv, since, "xpra: gave up writing to ", 2), "(c) no deadline: %s" % srv.tail())
+    e.close()
+
+
+def test_reload_file_copy(start, ctx):
+    """with no memfd, the copy of the relay is a file unlinked at once, dlopened through the fd kept for it"""
+    path = relay_copy(built_relay(ctx), os.path.join(ctx.dir, "relay.so"))
+    srv = start(args=["-xpramodule", path], env={"TIGHTVNC_TEST_XPRA_NO_MEMFD": "1", "TMPDIR": ctx.dir,
+                                                  "XDG_RUNTIME_DIR": ""})
+    expect(any("xpra: TIGHTVNC_TEST_XPRA_NO_MEMFD: relays are copied to a file" in line for line in log_lines(srv)),
+           "no line for the knob: %s" % srv.tail())
+    prefix = os.path.realpath(ctx.dir) + "/xvnc-relay-"
+    for n in range(2):
+        st = os.stat(relay_copy(built_relay(ctx), path))
+        line = reload(srv)
+        expect("xpra: relay reloaded" in line, "reload %d: %r" % (n + 1, line))
+        maps = relay_maps(srv)
+        expect(len(maps) == 1 and next(iter(maps)).startswith(prefix), "reload %d: mapped %r" % (n + 1, maps))
+        with open("/proc/%d/maps" % srv.proc.pid) as f:
+            expect(any(line.rstrip().endswith(next(iter(maps)) + " (deleted)") for line in f),
+                   "reload %d: the copy is not mapped as deleted" % (n + 1))
+        left = [name for name in os.listdir(ctx.dir) if name.startswith("xvnc-relay-")]
+        expect(not left, "reload %d: left in the directory: %r" % (n + 1, left))
+        fds = "/proc/%d/fd" % srv.proc.pid
+        links = []
+        for name in os.listdir(fds):
+            try:
+                links.append(os.readlink(os.path.join(fds, name)))
+            except OSError:
+                pass
+        kept = [link for link in links if link.startswith(prefix) and link.endswith(" (deleted)")]
+        expect(len(kept) == 1, "reload %d: fds for the copy: %r" % (n + 1, kept))
+        info = relay_info(srv)
+        expect(info["tightvnc.relay.file"] == "%d:%d" % (st.st_dev, st.st_ino),
+               "reload %d: %r, the new file is %d:%d" % (n + 1, info, st.st_dev, st.st_ino))
+
+
+def test_reload_module_rules(start, ctx):
+    """what a relay left behind: an fd registered is closed, a closed one cleared, a pointer keeps its image mapped"""
+    need("xdpyinfo")
+    stubs = {mode: relay_stub(ctx, mode) for mode in (15, 16, 17, 19)}
+    path = relay_copy(built_relay(ctx), os.path.join(ctx.dir, "relay.so"))
+    srv = start(args=["-xpramodule", path])
+    base = fd_count(srv)
+
+    def real(before=None):
+        """The real relay loaded over a stub: the reload line and the lines of the log since the signal.
+        before(lines) is called before any new connection is made to the server (one would take the
+        lowest fd free, which may be the one a stub left behind)."""
+        st = os.stat(relay_copy(built_relay(ctx), path))
+        since = log_size(srv)
+        line = reload(srv)
+        expect("xpra: relay reloaded" in line, "the real relay over a stub: %r" % line)
+        if before:
+            before(log_lines(srv, since))
+        info = relay_info(srv)
+        expect(info["tightvnc.relay.file"] == "%d:%d" % (st.st_dev, st.st_ino),
+               "the real relay over a stub: %r, its file is %d:%d" % (info, st.st_dev, st.st_ino))
+        return line, log_lines(srv, since)
+
+    def stub(mode):
+        relay_copy(stubs[mode], path)
+        line = reload(srv)
+        expect("xpra: relay reloaded" in line, "stub mode %d: %r" % (mode, line))
+        return reload_load(line)
+
+    # 15: a socket registered and left behind: closed by the core
+    stub(15)
+    line, lines = real()
+    expect(any(re.search(r"xpra: the relay of load \d+ left fd \d+ registered: closed", s) for s in lines),
+           "mode 15: %r" % lines)
+    expect(wait_for(lambda: fd_count(srv) == base, 2), "mode 15: %d fds, %d before" % (fd_count(srv), base))
+
+    # 16: one closed behind the core's back: its bits cleared, or every select fails
+    def spins(lines):
+        expect(any(re.search(r"xpra: the relay of load \d+ left fd \d+ registered: it was already closed", s)
+                   for s in lines), "mode 16: %r" % lines)
+        t0 = cpu_s(srv)
+        time.sleep(2.0)
+        used = cpu_s(srv) - t0
+        expect(used < 0.5, "mode 16: the server used %.2f s of CPU in 2 s" % used)
+        expect(xdpyinfo_answers(srv, 5), "mode 16: the server does not answer xdpyinfo")
+
+    stub(16)
+    real(spins)
+
+    # 17: a pointer into it left in a dispatch table: it stays mapped
+    k17 = stub(17)
+    line, lines = real()
+    expect(any("xpra: the relay of load %d left a pointer in SwappedProcVector: it stays mapped" % k17 in s
+               for s in lines), "mode 17: %r" % lines)
+    k = reload_load(line)
+    expect(relay_maps(srv) == {"/memfd:xpra-relay-%d" % k17, "/memfd:xpra-relay-%d" % k},
+           "mode 17: mapped %r" % relay_maps(srv))
+    line, lines = real()
+    k = reload_load(line)
+    expect(relay_maps(srv) == {"/memfd:xpra-relay-%d" % k17, "/memfd:xpra-relay-%d" % k},
+           "mode 17, one reload more: mapped %r" % relay_maps(srv))
+
+    # 19: a refused prepare that left a pointer: kept with its fd, so the next copy is not taken for it
+    relay_copy(stubs[19], path)
+    since = log_size(srv)
+    line = reload(srv)
+    lines = log_lines(srv, since)
+    kept = [re.search(r"xpra: the relay of load (\d+) left a pointer in SwappedProcVector: it stays mapped", s)
+            for s in lines]
+    kept = [int(m.group(1)) for m in kept if m]
+    expect("xpra: reload failed: stub: refused" in line and len(kept) == 1, "mode 19: %r" % lines)
+    line, lines = real()
+    k = reload_load(line)
+    expect(relay_maps(srv) == {"/memfd:xpra-relay-%d" % n for n in (k17, kept[0], k)},
+           "mode 19: mapped %r" % relay_maps(srv))
 
 
 TESTS = [(name[5:], fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]

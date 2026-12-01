@@ -12,13 +12,26 @@
  * Init.c and draw.c reach the module through the forwarders here (the
  * names of xpra.h).
  *
- * The module is loaded once, at start-up, from a private copy of its file
+ * The module is loaded at start-up, from a private copy of its file
  * (xpra_load.c), and only after the checks of its descriptor: its interface
  * number, the sizes of the structures it shares with the core, the layout
  * of every server structure it reads (xpra_abi.h), computed by each side
  * from the headers it was built with, and the digest of those headers
- * (relaydigest.h).  A module that fails any of them is refused and the
+ * (relaydigest.h).  A module that fails any of them is refused, and the
  * server does not start.
+ *
+ * SIGUSR2 (tightvncserver -reload) loads the file again and replaces the
+ * module, without restarting the server.  The signal is blocked for good
+ * and read from a signalfd, so it interrupts no select; the reload runs in
+ * the core's block handler, between two rounds of the dispatcher, where
+ * nothing of the module is on the stack.  Everything that can fail comes
+ * first, with the module attached left alone: a refused file changes
+ * nothing.  Then the commit, which cannot fail: the old module lets go of
+ * everything and hands its connections over; the core writes out what was
+ * queued for each, tells the client attached "server upgrade" (it
+ * reconnects) and closes them; a connection still before its hello goes
+ * on with the new module; and the old image is unloaded, unless a pointer
+ * into it was left where the server would follow it.
  *
  * At exit the core never calls the module: it closes the fds it holds,
  * which the module registered, itself.
@@ -43,6 +56,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <pwd.h>
+#include <signal.h>
 #include <dlfcn.h>
 #include <sys/types.h>
 #include <sys/time.h>
@@ -54,11 +68,20 @@
 
 #define XPRA_ABI_WANT_NAMES		/* the names, for the log */
 #include "xpra_abi.h"			/* and the server headers */
+#include "extnsionst.h"			/* EventSwapVector */
+#include "opaque.h"			/* dispatchException */
 #include "xpra_mod.h"
 #include "xpra_load.h"
 #include "xpra.h"
 #include "buildid.h"	/* XVNCRELEASE, XVNCBUILD: written by the Makefile */
 #include "relaydigest.h"	/* XPRA_HEADER_DIGEST: written by the Makefile */
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+/* set while a client has grabbed the server (os/connection.c) */
+extern int GrabInProgress;
 
 /* who is at the other end of a unix socket: struct ucred, by another name */
 #if defined(__linux__) && defined(SO_PEERCRED)
@@ -71,6 +94,12 @@ typedef struct {
 
 #define CORE_MAX_BACKLOG	(192 * 1024 * 1024)	/* unsent output */
 #define CORE_REFUSED_MS		10000	/* between two lines of refusals */
+#define CORE_DRAIN_MS		5000	/* then a connection let go of is closed */
+#define CORE_DRAIN_WRITE	(4 * 1024 * 1024)	/* to one, in one pass */
+#define CORE_DRAIN_READ		(256 * 1024)	/* from one, in one pass */
+#define CORE_DRAIN_PASS_MS	20	/* between two passes */
+#define CORE_DEFERRED_MS	100	/* between two looks at a reload put off */
+#define CORE_MAX_RANGES		16	/* PT_LOAD ranges of an image looked at */
 
 /* coreState */
 #define CORE_NONE		0	/* no relay: before the first, or no -xpra */
@@ -153,6 +182,51 @@ static int coreRefusedSince = 0;
 static XpraConn coreConns[MAXSOCKS];
 static XpraHandover coreHandover = { 0, MAXSOCKS, coreConns };
 
+/* SIGUSR2: blocked for good, and read from a signalfd */
+static volatile sig_atomic_t coreSigCaught = 0;	/* by the backup handler */
+static int coreSigFd = -1;
+static Bool coreReloadWanted = FALSE;
+static Bool coreDeferLogged = FALSE;	/* "reload deferred", said once */
+static Bool coreNeedHandlers = FALSE;	/* the block and wakeup handlers */
+
+/*
+ * A connection let go of at a reload: what was queued for it is written
+ * out (then, for the client attached, the disconnect packet), its end is
+ * shut down, and it is closed at the end of file from the client, or at
+ * the deadline.  Static, as the handover is; the table outlives a reset.
+ */
+typedef struct {
+    Bool used;
+    int fd;
+    char name[XPRA_CONN_NAME];
+    unsigned char *buf;			/* from malloc: buf[pos..len) to be written */
+    size_t pos, len;
+    size_t fpos;			/* of coreUpgradeFrame; all of it: none */
+    Bool shut;				/* everything written, our end shut down */
+    CARD32 start, deadline;
+} CoreDrain;
+
+static CoreDrain coreDrain[MAXSOCKS];
+static int coreDrainCount = 0;
+static CARD32 coreDrainMs = CORE_DRAIN_MS;	/* TIGHTVNC_TEST_XPRA_DRAIN_MS */
+static unsigned char coreJunk[65536];	/* what a drained client sends */
+
+/*
+ * ["disconnect", "server upgrade"], as xpraDisconnect sends it, and as a
+ * stock server does for "xpra upgrade": a header ('P', rencodeplus and
+ * flush, level 0, chunk 0, 27 bytes), then a list of two strings.  Stock
+ * clients compare the reason exactly; with it they connect again.
+ */
+static const unsigned char coreUpgradeFrame[35] = {
+    'P', 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1b,
+    0xc2, 0x8a, 'd', 'i', 's', 'c', 'o', 'n', 'n', 'e', 'c', 't',
+    0x8e, 's', 'e', 'r', 'v', 'e', 'r', ' ', 'u', 'p', 'g', 'r', 'a', 'd', 'e'
+};
+
+/* TIGHTVNC_TEST_XPRA_HEAP: the heap in use, said after each reload */
+static Bool coreHeapKnob = FALSE;
+static Bool coreHeapDue = FALSE;	/* once the drain is over */
+
 static void coreUnload(CoreImage *im);
 
 
@@ -211,7 +285,8 @@ xpraUseMsg(void)
 	   "loopback\n"
 	   "                       interface (no authentication: tunnel it;\n"
 	   "                       any local user can connect)\n");
-    ErrorF("-xpramodule path       the Xpra relay to load; by default\n"
+    ErrorF("-xpramodule path       the Xpra relay to load, and to load again on\n"
+	   "                       SIGUSR2 (tightvncserver -reload); by default\n"
 	   "                       ../lib/tightvnc/xpra-relay.so beside the\n"
 	   "                       executable, or hw/vnc/xpra-relay.so in the tree\n");
 }
@@ -575,10 +650,17 @@ xpraScreenInit(ScreenPtr pScreen)
     coreDepth--;
 }
 
+static void coreBlock(pointer data, OSTimePtr pTimeout, pointer pReadmask);
+static void coreWakeup(pointer data, int result, pointer pReadmask);
+
 /* called from ProcessInputEvents */
 void
 xpraCheckFds(void)
 {
+    /* with or without -xpra: a SIGUSR2 is noticed through these */
+    if (coreNeedHandlers &&
+	RegisterBlockAndWakeupHandlers(coreBlock, coreWakeup, NULL))
+	coreNeedHandlers = FALSE;
     if (coreState != CORE_ATTACHED)
 	return;
     coreDepth++;
@@ -946,6 +1028,76 @@ refused:
     return NULL;
 }
 
+/* does a word of the n bytes at p lie in one of the ranges? */
+static Bool
+corePointsInto(const void *p, size_t n, const XlRange *r, int nr)
+{
+    const unsigned char *b = (const unsigned char *)p;
+    uintptr_t w;
+    size_t i;
+    int k;
+
+    for (i = 0; i + sizeof(w) <= n; i += sizeof(w)) {
+	memcpy(&w, b + i, sizeof(w));
+	for (k = 0; k < nr; k++) {
+	    if (w >= r[k].start && w < r[k].end)
+		return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/*
+ * Where a relay would wrap something of the server's: the dispatch tables,
+ * the screens' procedures, those rfb saved, the two input devices.  A
+ * word there that lies in the image (its data as well as its code) keeps
+ * it mapped: what the core knows to point into a relay has been moved out
+ * of it, and nm cannot see a pointer stored by assignment.  TRUE, with
+ * where, if one is found; a false match costs only a mapping.
+ */
+static Bool
+coreLeftPointer(CoreImage *im, char *where, size_t n)
+{
+    XlRange r[CORE_MAX_RANGES];
+    int nr = xlImageRanges(im->copy.name, r, CORE_MAX_RANGES), i;
+
+    if (nr <= 0)
+	return FALSE;
+#define CORE_SCAN(table) \
+    if (corePointsInto(table, sizeof(table), r, nr)) { \
+	snprintf(where, n, "%s", #table); \
+	return TRUE; \
+    }
+    CORE_SCAN(InitialVector)
+    CORE_SCAN(ProcVector)
+    CORE_SCAN(SwappedProcVector)
+    CORE_SCAN(EventSwapVector)
+    CORE_SCAN(ReplySwapVector)
+#undef CORE_SCAN
+    for (i = 0; i < screenInfo.numScreens; i++) {
+	if (screenInfo.screens[i] &&
+	    corePointsInto(screenInfo.screens[i], sizeof(ScreenRec), r, nr)) {
+	    snprintf(where, n, "screen %d", i);
+	    return TRUE;
+	}
+    }
+    if (corePointsInto(&rfbScreen, sizeof(rfbScreen), r, nr)) {
+	snprintf(where, n, "rfbScreen");
+	return TRUE;
+    }
+    if (inputInfo.keyboard &&
+	corePointsInto(inputInfo.keyboard, sizeof(DeviceIntRec), r, nr)) {
+	snprintf(where, n, "the keyboard device");
+	return TRUE;
+    }
+    if (inputInfo.pointer &&
+	corePointsInto(inputInfo.pointer, sizeof(DeviceIntRec), r, nr)) {
+	snprintf(where, n, "the pointer device");
+	return TRUE;
+    }
+    return FALSE;
+}
+
 /*
  * The one way an image record goes: the copy's fd is closed, and the
  * record freed, only once the image is known to be gone.  An image still
@@ -955,12 +1107,23 @@ refused:
 static void
 coreUnload(CoreImage *im)
 {
-    if (im->handle && !xlUnload(im->handle, im->copy.name)) {
-	rfbLog("xpra: the relay of load %lu could not be unloaded (it stays "
-	       "mapped)\n", im->load);
-	im->next = coreKept;
-	coreKept = im;
-	return;
+    char where[64];
+
+    if (im->handle) {
+	if (coreLeftPointer(im, where, sizeof(where))) {
+	    rfbLog("xpra: the relay of load %lu left a pointer in %s: it stays "
+		   "mapped\n", im->load, where);
+	    im->next = coreKept;
+	    coreKept = im;
+	    return;
+	}
+	if (!xlUnload(im->handle, im->copy.name)) {
+	    rfbLog("xpra: the relay of load %lu could not be unloaded (it stays "
+		   "mapped)\n", im->load);
+	    im->next = coreKept;
+	    coreKept = im;
+	    return;
+	}
     }
     if (im->copy.fd >= 0)
 	close(im->copy.fd);
@@ -982,6 +1145,414 @@ coreDescribe(CoreImage *im, char *buf, size_t n, char *note, size_t nn)
     if (strcmp(im->build, XVNCBUILD) != 0)
 	snprintf(note, nn, "; the X server itself is build %s: changes outside "
 		 "the relay need a restart", XVNCBUILD);
+}
+
+
+/****************************************************************************/
+/*
+ * The connections the old module lets go of at a reload: what was queued
+ * for each is written out, then, for the client attached, the disconnect
+ * packet; the core's end is shut down, and the connection closed at the
+ * end of file from the client, or at the deadline.  Their fds are out of
+ * the select's sets: the block handler's short timeout drives the passes.
+ */
+
+/* an entry of the handover, taken into the drain */
+static void
+coreDrainAdd(XpraConn *e, CARD32 now)
+{
+    CoreDrain *d = NULL;
+    int i;
+
+    for (i = 0; i < MAXSOCKS; i++) {
+	if (!coreDrain[i].used) {
+	    d = &coreDrain[i];
+	    break;
+	}
+    }
+    if (!d) {
+	/* cannot be: each one holds an open fd below MAXSOCKS */
+	close(e->fd);
+	free(e->out);
+	return;
+    }
+    d->used = TRUE;
+    d->fd = e->fd;
+    snprintf(d->name, sizeof(d->name), "%.*s", (int)sizeof(e->name) - 1,
+	     e->name);
+    d->buf = e->out;
+    d->len = e->out ? e->outLen : 0;
+    d->pos = e->outPos < d->len ? e->outPos : d->len;
+    d->fpos = e->kind == XPRA_CONN_UPGRADE ? 0 : sizeof(coreUpgradeFrame);
+    d->shut = FALSE;
+    d->start = now;
+    d->deadline = now + coreDrainMs;
+    coreDrainCount++;
+}
+
+static void
+coreDrainClose(CoreDrain *d, fd_set *rm)
+{
+    close(d->fd);
+    FD_CLR(d->fd, rm);
+    free(d->buf);
+    memset(d, 0, sizeof(*d));
+    coreDrainCount--;
+}
+
+/* a little of one drained connection written, then read: FALSE if closed */
+static Bool
+coreDrainOne(CoreDrain *d, CARD32 now, fd_set *rm)
+{
+    size_t sent = 0, got = 0;
+    ssize_t n;
+
+    /* first, before anything is written: a client that reads nothing is
+       not waited for */
+    if ((int)(now - d->deadline) >= 0) {
+	if (!d->shut)
+	    rfbLog("xpra: gave up writing to %s after %d ms\n", d->name,
+		   (int)(now - d->start));
+	coreDrainClose(d, rm);
+	return FALSE;
+    }
+    while (!d->shut && sent < CORE_DRAIN_WRITE) {
+	const unsigned char *p;
+	size_t left;
+
+	if (d->pos < d->len) {
+	    p = d->buf + d->pos;
+	    left = d->len - d->pos;
+	} else if (d->fpos < sizeof(coreUpgradeFrame)) {
+	    /* after what was queued, which ends where a packet does */
+	    p = coreUpgradeFrame + d->fpos;
+	    left = sizeof(coreUpgradeFrame) - d->fpos;
+	} else {
+	    break;
+	}
+	if (left > CORE_DRAIN_WRITE - sent)
+	    left = CORE_DRAIN_WRITE - sent;
+	n = send(d->fd, (const char *)p, left, MSG_NOSIGNAL | MSG_DONTWAIT);
+	if (n > 0) {
+	    if (d->pos < d->len)
+		d->pos += (size_t)n;
+	    else
+		d->fpos += (size_t)n;
+	    sent += (size_t)n;
+	} else if (n < 0 && errno == EINTR) {
+	    continue;
+	} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+	    break;
+	} else {
+	    coreDrainClose(d, rm);
+	    return FALSE;
+	}
+    }
+    /* all of it written: the client reads up to our end of file, then closes */
+    if (!d->shut && d->pos >= d->len && d->fpos >= sizeof(coreUpgradeFrame)) {
+	shutdown(d->fd, SHUT_WR);
+	d->shut = TRUE;
+	free(d->buf);
+	d->buf = NULL;
+    }
+    /*
+     * What the client sends is read and thrown away: so that it does not
+     * block on us, and so that the close sends no reset, which would throw
+     * away what is still queued for it.  Only so much a pass: a client
+     * that keeps writing would otherwise keep the server in here.
+     */
+    while (got < CORE_DRAIN_READ) {
+	n = recv(d->fd, (char *)coreJunk, sizeof(coreJunk), MSG_DONTWAIT);
+	if (n > 0) {
+	    got += (size_t)n;
+	} else if (n < 0 && errno == EINTR) {
+	    continue;
+	} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+	    break;
+	} else {
+	    coreDrainClose(d, rm);		/* its end of file, or an error */
+	    return FALSE;
+	}
+    }
+    return TRUE;
+}
+
+static void
+coreDrainPass(fd_set *rm)
+{
+    CARD32 now = GetTimeInMillis();
+    int i;
+
+    for (i = 0; i < MAXSOCKS && coreDrainCount > 0; i++) {
+	if (coreDrain[i].used)
+	    coreDrainOne(&coreDrain[i], now, rm);
+    }
+}
+
+
+/****************************************************************************/
+/*
+ * Reloading.  SIGUSR2 is noticed after a select (coreWakeup), and the
+ * reload runs at the next safe point, the block handler (coreBlock):
+ * called only from WaitForSomething, between two rounds of the dispatcher,
+ * with no request, hook, timer, callback or packet on the stack.
+ */
+
+/* the backup handler: there only for SigCgt, and should SIGUSR2 be unblocked */
+static void
+coreSigBackup(int sig)
+{
+    coreSigCaught = 1;
+}
+
+/* *pTimeout made no longer than ms: never lengthened */
+static void
+coreShorten(OSTimePtr pTimeout, int ms)
+{
+    static struct timeval tv;
+    struct timeval *t = *pTimeout;
+
+    if (t && (t->tv_sec < ms / 1000 ||
+	      (t->tv_sec == ms / 1000 && t->tv_usec <= (ms % 1000) * 1000)))
+	return;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    *pTimeout = &tv;
+}
+
+/* why a reload must wait, or NULL if it may run now */
+static const char *
+coreDeferReason(void)
+{
+    /* cannot be in the block handler: a guard against a later caller */
+    if (coreDepth != 0)
+	return "the relay is in use";
+    /* the commit takes fds out of the sets; the client asked for the server */
+    if (GrabInProgress)
+	return "a client has grabbed the server";
+    /* the reload runs in the next generation, or never */
+    if (dispatchException)
+	return "a server reset or exit is pending";
+    return NULL;
+}
+
+/*
+ * Step B3: what the old relay handed over is the core's now; what it
+ * registered and neither closed nor handed over is a leak, closed here
+ * when it is still that socket.  The counts are by kind of entry.
+ */
+static void
+coreTakeOver(unsigned long j, unsigned long k, fd_set *rm, int *counts)
+{
+    char seen[MAXSOCKS];
+    CARD32 now = GetTimeInMillis();
+    struct stat st;
+    int i, fd;
+
+    memset(seen, 0, sizeof(seen));
+    for (i = 0; i <= XPRA_CONN_ADOPT; i++)
+	counts[i] = 0;
+    for (i = 0; i < coreHandover.n; i++) {
+	XpraConn *e = &coreConns[i];
+
+	fd = e->fd;
+	if (fd < 0 || fd >= MAXSOCKS || coreReg[fd].owner != j || seen[fd]) {
+	    /* it may be someone else's: left alone */
+	    rfbLog("xpra: the relay of load %lu handed over fd %d, which it had "
+		   "not registered: ignored\n", j, fd);
+	    free(e->in);
+	    free(e->out);
+	    e->in = e->out = NULL;
+	    e->kind = 0;			/* the new relay passes it by */
+	    continue;
+	}
+	switch (e->kind) {
+	case XPRA_CONN_UPGRADE:
+	case XPRA_CONN_DRAIN:
+	    seen[fd] = 1;
+	    RemoveEnabledDevice(fd);
+	    memset(&coreReg[fd], 0, sizeof(coreReg[fd]));
+	    /* the select's set was copied before the block handler */
+	    FD_CLR(fd, rm);
+	    free(e->in);
+	    coreDrainAdd(e, now);
+	    e->in = e->out = NULL;		/* the drain's now */
+	    if (e->kind == XPRA_CONN_UPGRADE)
+		rfbLog("xpra: disconnecting %.*s: server upgrade\n",
+		       (int)sizeof(e->name) - 1, e->name);
+	    counts[e->kind]++;
+	    break;
+	case XPRA_CONN_ADOPT:
+	    seen[fd] = 1;
+	    coreReg[fd].owner = k;
+	    counts[XPRA_CONN_ADOPT]++;
+	    break;
+	default:
+	    /* no such kind: its fd is one of the leaks below */
+	    free(e->in);
+	    free(e->out);
+	    e->in = e->out = NULL;
+	    e->kind = 0;
+	    break;
+	}
+    }
+
+    for (fd = 0; fd < MAXSOCKS; fd++) {
+	int rc, err;
+
+	if (coreReg[fd].owner != j || seen[fd])
+	    continue;
+	rc = fstat(fd, &st);
+	err = rc < 0 ? errno : 0;
+	if (rc == 0 && st.st_dev == coreReg[fd].dev &&
+	    st.st_ino == coreReg[fd].ino) {
+	    RemoveEnabledDevice(fd);
+	    close(fd);
+	    FD_CLR(fd, rm);
+	    rfbLog("xpra: the relay of load %lu left fd %d registered: closed\n",
+		   j, fd);
+	} else if (rc < 0 && err == EBADF) {
+	    /*
+	     * Closed behind the core's back.  The number is free, so the bits
+	     * it left are nobody else's; left set, they would make every
+	     * select fail, and the server spin.
+	     */
+	    RemoveEnabledDevice(fd);
+	    FD_CLR(fd, rm);
+	    rfbLog("xpra: the relay of load %lu left fd %d registered: it was "
+		   "already closed\n", j, fd);
+	} else {
+	    /* an X client's, a viewer's, nobody's: the core cannot tell */
+	    rfbLog("xpra: the relay of load %lu left fd %d registered: it now "
+		   "names another file, left alone\n", j, fd);
+	}
+	memset(&coreReg[fd], 0, sizeof(coreReg[fd]));
+    }
+}
+
+/*
+ * A reload (steps A1-A5, then B1-B7).  Everything that can fail comes
+ * first, in coreLoad, and leaves the relay attached as it was.  From B1 on
+ * nothing can fail: the core's tables are static, detach frees and hands
+ * over without allocating, and attach may not fail as a whole.
+ */
+static void
+coreReload(fd_set *rm)
+{
+    CoreImage *old = coreCur, *im;
+    CARD32 t0 = GetTimeInMillis();
+    char why[256], what[XL_PATH + 256], note[160], was[160];
+    unsigned long j;
+    int counts[XPRA_CONN_ADOPT + 1];
+
+    if (!old)
+	return;
+    j = old->load;
+    snprintf(was, sizeof(was), "%s (build %s)", old->release, old->build);
+
+    /* A1-A5: the new image, checked and prepared; nothing else changed */
+    im = coreLoad(why, sizeof(why));
+    if (!im) {
+	rfbLog("xpra: reload failed: %s; the relay of load %lu (%s) goes on\n",
+	       why, j, was);
+	coreHeapDue = coreHeapKnob;
+	return;
+    }
+
+    /* B1: the forwarders and trampolines call nothing of a module now */
+    coreState = CORE_RELOADING;
+    /* B2: the old relay lets go of everything, and queues nothing */
+    coreHandover.n = 0;
+    coreDepth++;
+    (*old->mod->detach)(&coreHandover);
+    coreDepth--;
+    coreTimerCancel();
+    /* B3 */
+    coreTakeOver(j, im->load, rm, counts);
+    /* B4: the new image is current first, for addFd's and closeFd's checks */
+    coreCur = im;
+    coreDepth++;
+    (*im->mod->attach)(&coreHandover);
+    coreDepth--;
+    coreHandover.n = 0;
+    /* B5 */
+    coreMod = im->mod;
+    coreState = CORE_ATTACHED;
+    /* B6: unmapped, unless something still points into it */
+    coreUnload(old);
+    /* B7 */
+    coreDescribe(im, what, sizeof(what), note, sizeof(note));
+    rfbLog("xpra: relay reloaded from %s in %lu ms, replacing load %lu (%s); "
+	   "told \"server upgrade\": %d, carried over: %d, drained: %d%s\n",
+	   what, (unsigned long)(GetTimeInMillis() - t0), j, was,
+	   counts[XPRA_CONN_UPGRADE], counts[XPRA_CONN_ADOPT],
+	   counts[XPRA_CONN_DRAIN], note);
+    coreHeapDue = coreHeapKnob;
+}
+
+/*
+ * After every main select.  The signalfd is not a device to wake the
+ * dispatcher for: with its bit cleared, WaitForSomething goes back to the
+ * block handler at once if nothing else is readable.
+ */
+static void
+coreWakeup(pointer data, int result, pointer pReadmask)
+{
+    fd_set *rm = (fd_set *)pReadmask;
+    Bool got = FALSE;
+
+    if (coreSigFd >= 0 && result > 0 && FD_ISSET(coreSigFd, rm)) {
+	if (xlDrainSignalFd(coreSigFd) > 0)
+	    got = TRUE;
+	FD_CLR(coreSigFd, rm);
+    }
+    if (coreSigCaught) {
+	coreSigCaught = 0;
+	got = TRUE;
+    }
+    if (!got)
+	return;
+    if (!xpraEnabled) {
+	rfbLog("xpra: reload ignored: this server was started without -xpra\n");
+	return;
+    }
+    rfbLog("xpra: reload requested (SIGUSR2)\n");
+    coreReloadWanted = TRUE;
+}
+
+/*
+ * Before every main select: the reload, when it is wanted and may run;
+ * then a pass over the connections being drained.
+ */
+static void
+coreBlock(pointer data, OSTimePtr pTimeout, pointer pReadmask)
+{
+    if (coreReloadWanted) {
+	const char *why = coreDeferReason();
+
+	if (why) {
+	    if (!coreDeferLogged)
+		rfbLog("xpra: reload deferred: %s\n", why);
+	    coreDeferLogged = TRUE;
+	    coreShorten(pTimeout, CORE_DEFERRED_MS);
+	} else {
+	    coreReloadWanted = FALSE;
+	    coreDeferLogged = FALSE;
+	    coreReload((fd_set *)pReadmask);
+	    /* the releases detach queued go at once, and so does the drain */
+	    coreShorten(pTimeout, 0);
+	}
+    }
+    if (coreDrainCount > 0) {
+	coreDrainPass((fd_set *)pReadmask);
+	if (coreDrainCount > 0)
+	    coreShorten(pTimeout, CORE_DRAIN_PASS_MS);
+    }
+    /* for the tests: with no client of the relay that went left */
+    if (coreHeapDue && coreDrainCount == 0) {
+	coreHeapDue = FALSE;
+	rfbLog("xpra: heap in use %ld\n", xlHeapInUse());
+    }
 }
 
 
@@ -1033,12 +1604,27 @@ coreStart(void)
 	rfbLog("xpra: TIGHTVNC_TEST_XPRA_BACKLOG: a client is dropped "
 	       "beyond %ld bytes of unsent output\n", limit);
     }
-    /* ...and (tests/run-tests) the copy of the relay made in a file */
+    /* ...a shorter wait for a client let go of at a reload, reading nothing */
+    test = getenv("TIGHTVNC_TEST_XPRA_DRAIN_MS");
+    limit = test ? atol(test) : 0;
+    if (limit > 0 && limit < CORE_DRAIN_MS) {
+	coreDrainMs = (CARD32)limit;
+	rfbLog("xpra: TIGHTVNC_TEST_XPRA_DRAIN_MS: closing drained connections "
+	       "after %ld ms\n", limit);
+    }
+    /* ...the copy of the relay made in a file */
     test = getenv("TIGHTVNC_TEST_XPRA_NO_MEMFD");
     if (test && strcmp(test, "1") == 0) {
 	coreNoMemfd = TRUE;
 	rfbLog("xpra: TIGHTVNC_TEST_XPRA_NO_MEMFD: relays are copied to a "
 	       "file\n");
+    }
+    /* ...and the heap in use, said after each reload */
+    test = getenv("TIGHTVNC_TEST_XPRA_HEAP");
+    if (test && strcmp(test, "1") == 0) {
+	coreHeapKnob = TRUE;
+	rfbLog("xpra: TIGHTVNC_TEST_XPRA_HEAP: the heap in use is logged after "
+	       "each reload\n");
     }
     core.startTime = (int64_t)time(NULL);
     /* application ids are counted from here for the life of the process */
@@ -1077,6 +1663,49 @@ coreStart(void)
     rfbLog("xpra: relay loaded from %s%s\n", what, note);
 }
 
+/*
+ * Called from OsVendorInit, in every generation: acts once, with or
+ * without -xpra.  From here on SIGUSR2 is blocked, and waits for the
+ * signalfd xpraInit makes; it never kills the server.
+ */
+void
+xpraEarlyInit(void)
+{
+    static Bool done = FALSE;
+
+    if (done)
+	return;
+    done = TRUE;
+    if (xlBlockUsr2(coreSigBackup) < 0)
+	rfbLog("xpra: reloading the relay is not available: SIGUSR2: %s\n",
+	       strerror(errno));
+}
+
+/*
+ * The signalfd SIGUSR2 is read from, watched by the main select.  Made
+ * here, not in OsVendorInit: CreateWellKnownSockets empties the select's
+ * set after OsInit.  A signal that came before waits in it.
+ */
+static void
+coreSignalFd(void)
+{
+    int fd = xlSignalFd();
+
+    if (fd < 0) {
+	rfbLog("xpra: reloading the relay is not available: signalfd: %s\n",
+	       strerror(errno));
+	return;
+    }
+    if (fd >= MAXSOCKS) {
+	close(fd);
+	rfbLog("xpra: reloading the relay is not available: signalfd: fd %d is "
+	       "not below MAXSOCKS (%d)\n", fd, MAXSOCKS);
+	return;
+    }
+    coreSigFd = fd;
+    AddEnabledDevice(fd);
+}
+
 /* called from InitOutput, at start and again after every server reset */
 void
 xpraInit(void)
@@ -1085,12 +1714,20 @@ xpraInit(void)
 
     if (!started) {
 	started = TRUE;
+	coreSignalFd();
 	if (coreModuleArg && !xpraEnabled)
 	    rfbLog("xpra: -xpramodule is ignored: no -xpra, -xprasocket or "
 		   "-xpraport\n");
 	if (xpraEnabled)
 	    coreStart();
     }
+    /*
+     * The dix frees them at every reset.  With or without -xpra: without,
+     * a SIGUSR2 is said to be ignored.  Should there be no memory, the
+     * forwarder from ProcessInputEvents tries again.
+     */
+    coreNeedHandlers = !RegisterBlockAndWakeupHandlers(coreBlock, coreWakeup,
+						       NULL);
     if (!xpraEnabled)
 	return;
 
@@ -1119,18 +1756,23 @@ xpraInit(void)
 /*
  * Called when the server exits, after a FatalError as well.  The module is
  * not called (it may be the code that was running when FatalError came):
- * what it registered is closed here, and its clients see the end of file.
+ * what it registered is closed here, and so are the connections being
+ * drained; their clients see the end of file.
  */
 void
 xpraShutdown(void)
 {
-    int fd;
+    int fd, i;
 
     if (!xpraEnabled)
 	return;
     for (fd = 0; fd < MAXSOCKS; fd++) {
 	if (coreReg[fd].owner)
 	    close(fd);
+    }
+    for (i = 0; i < MAXSOCKS; i++) {
+	if (coreDrain[i].used)
+	    close(coreDrain[i].fd);
     }
     if (coreSocketPath[0] && coreUnixSock >= 0)
 	unlink(coreSocketPath);

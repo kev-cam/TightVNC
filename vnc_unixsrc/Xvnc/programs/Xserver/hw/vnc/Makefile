@@ -8,7 +8,8 @@ endif
 
 # The X server's part of the Xpra relay (xpra_core.c, xpra_load.c) goes into
 # libvnc.a.  The relay itself (xpra.c, xpra_wire.c) does not: it is
-# xpra-relay.so, which Xvnc loads at start-up.  See xpra_mod.h.
+# xpra-relay.so, which Xvnc loads at start-up and loads again on SIGUSR2
+# (tightvncserver -reload).  See xpra_mod.h.
 SRCS = init.c sockets.c kbdptr.c cmap.c draw.c cutpaste.c dispcur.c sprite.c rfbserver.c translate.c httpd.c auth.c rre.c corre.c stats.c hextile.c zlib.c tight.c cursor.c xpra_core.c xpra_load.c
 OBJS = $(SRCS:.c=.o)
 INCS = -I. -I../../../../exports/include/X11 -I../../../../include/fonts -I../../cfb -I../../mfb -I../../mi -I../../include -I../../os -I../../../../../include -I../../../../exports/include

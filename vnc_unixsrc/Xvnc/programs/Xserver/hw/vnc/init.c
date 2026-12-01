@@ -882,6 +882,7 @@ AbortDDX()
 void
 OsVendorInit()
 {
+    xpraEarlyInit();
 }
 
 void
