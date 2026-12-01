@@ -372,6 +372,77 @@ xlWriteAll(int fd, const unsigned char *p, size_t n)
     return 0;
 }
 
+/* n bytes of fd from offset at, or fewer at its end: how many, or -1 */
+static ssize_t
+xlReadAt(int fd, unsigned char *p, size_t n, unsigned long long at)
+{
+    size_t got = 0;
+
+    while (got < n) {
+	ssize_t r = pread(fd, p + got, n - got, (off_t)(at + got));
+
+	if (r < 0 && errno == EINTR)
+	    continue;
+	if (r < 0)
+	    return -1;
+	if (r == 0)
+	    break;
+	got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
+
+/*
+ * The sealed copy (fd) read back and compared with the file, byte for
+ * byte: 0 if the file is still the done bytes of CRC crc that were copied,
+ * and the copy is those bytes; else -1 with why.  buf, of size bytes, is
+ * used in two halves.
+ */
+static int
+xlSameAsCopied(int fd, const XlFile *f, unsigned long long done, uLong crc,
+	       unsigned char *buf, size_t size, char *why, size_t n)
+{
+    unsigned char *mine = buf, *file = buf + size / 2;
+    unsigned long long at;
+    uLong now = crc32(0L, Z_NULL, 0);
+    struct stat cs, fs;
+    int differ = 0;
+
+    if (fstat(fd, &cs) < 0)
+	return xlFail(why, n, "cannot read back the copy of %s: %s",
+		      f->real, strerror(errno));
+    if (fstat(f->fd, &fs) < 0)
+	return xlFail(why, n, "%s: %s", f->real, strerror(errno));
+    if ((unsigned long long)fs.st_size != done)
+	goto changed;
+    /* no more than the bytes copied: the copy could have been made larger */
+    for (at = 0; at < done; at += size / 2) {
+	size_t want = done - at < size / 2 ? (size_t)(done - at) : size / 2;
+	ssize_t got = xlReadAt(fd, mine, want, at), had;
+
+	if (got < 0)
+	    return xlFail(why, n, "cannot read back the copy of %s: %s",
+			  f->real, strerror(errno));
+	had = xlReadAt(f->fd, file, want, at);
+	if (had < 0)
+	    return xlFail(why, n, "%s: %s", f->real, strerror(errno));
+	if ((size_t)had != want)
+	    goto changed;
+	if ((size_t)got != want || memcmp(mine, file, want) != 0)
+	    differ = 1;
+	now = crc32(now, file, (uInt)want);
+    }
+    if (now != crc)
+	goto changed;
+    if (differ || (unsigned long long)cs.st_size != done)
+	return xlFail(why, n, "the copy of %s changed before it was sealed",
+		      f->real);
+    return 0;
+
+changed:
+    return xlFail(why, n, "%s changed while it was being checked", f->real);
+}
+
 int
 xlCopy(XlFile *f, unsigned long load, int noMemfd, XlCopy *c, char *why,
        size_t n)
@@ -452,6 +523,16 @@ xlCopy(XlFile *f, unsigned long load, int noMemfd, XlCopy *c, char *why,
 	       strerror(errno));
 	goto failed;
     }
+    /*
+     * ...which they could until now: opening /proc/PID/fd/N to write takes
+     * no more than reading this process's state, and ptrace_scope does not
+     * restrict that.  So the sealed copy is read back and compared with the
+     * file byte for byte, not by its CRC, which whoever chooses the bytes
+     * can keep.
+     */
+    if (sealed &&
+	xlSameAsCopied(fd, f, done, crc, buf, sizeof(buf), why, n) < 0)
+	goto failed;
     /* above the fds X clients need (MAXSOCKS); where it can go */
     keep = fcntl(fd, F_DUPFD_CLOEXEC, 256);
     if (keep >= 0) {
