@@ -304,8 +304,9 @@ layout, header digest, undefined symbol, library).  A change elsewhere in
 the server is not refused, but takes effect only when the server is
 restarted: the log line then names the build the X server itself is.  The
 file must be a regular file belonging to root, to the server's user or to
-the executable's owner, no more writable than the executable, in a
-directory that no one else can write.
+the executable's owner, and no more writable than the executable
+(group-writable only if the executable is, with the same group); its
+directory must meet the same two rules.
 .PP
 A server that predates this release dies of SIGUSR2;
 \fBtightvncserver \-reload\fR checks that first.

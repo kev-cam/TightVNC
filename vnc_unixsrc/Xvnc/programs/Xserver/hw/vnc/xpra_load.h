@@ -73,8 +73,8 @@ extern int xlResolve(const char *arg, const XlExe *e, char *path, size_t n,
 /*
  * The file at path, if it may be loaded: a regular file of 4 KiB to 64 MiB,
  * of the right owner, no more writable than the executable, in a directory
- * no one else can write, a shared object for this machine.  Opened, never
- * by following a link or waiting on a FIFO.
+ * that meets the same two rules, a shared object for this machine.  Opened,
+ * never by following a link or waiting on a FIFO.
  */
 extern int xlOpenChecked(const char *path, const XlExe *e, XlFile *f,
 			 char *why, size_t n);

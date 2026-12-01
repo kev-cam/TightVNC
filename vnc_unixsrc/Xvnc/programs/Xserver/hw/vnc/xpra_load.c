@@ -294,7 +294,7 @@ xlOpenChecked(const char *path, const XlExe *e, XlFile *f, char *why, size_t n)
 	goto refused;
     }
 
-    /* the directory: sticky or not, no one else may write in it */
+    /* the directory, sticky or not: the same rules */
     if (!xlOwnerOk((unsigned long)ds.st_uid, e)) {
 	xlFail(why, n, "the directory %s belongs to uid %lu (root, uid %lu or "
 	       "the server's owner %lu expected)", dir, (unsigned long)ds.st_uid,
