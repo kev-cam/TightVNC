@@ -61,6 +61,7 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -99,6 +100,7 @@ extern char *desktopName;
 #define XPRA_MIN_LZ4		256
 #define XPRA_MAX_CURSOR		128	/* pixels a side */
 #define XPRA_APPS_VERSION	1	/* of choosing applications: "tightvnc.apps" */
+#define XPRA_FILES_VERSION	1	/* of lending files: "tightvnc.files" */
 #define XPRA_MAX_APPS		512	/* in one list */
 #define XPRA_MAX_CHOICES	1024	/* ids read from one select-applications */
 #define XPRA_MAX_TYPES		16	/* window types listed for one application */
@@ -134,6 +136,7 @@ typedef struct _XpraClient {
     unsigned long appsHash;	/* ...and of everything in it */
     CARD32 appsTime;		/* when it was sent */
     char label[200];		/* what it is, for information requests */
+    Bool files;			/* takes files: "tightvnc.files" */
 } XpraClient;
 
 /*
@@ -245,6 +248,9 @@ extern int NumCurrentSelections;
 static void xpraCloseClient(XpraClient *c, const char *why);
 static void xpraDrop(XpraClient *c, const char *why);
 static void xpraDetach(void);
+static void xpraFilesCloseAll(void);
+static Bool xpraFilesDispatch(XwValue *p);
+static void xpraFilesFlush(void);
 
 
 /****************************************************************************/
@@ -2200,6 +2206,7 @@ xpraModTimer(uint32_t now)
     }
     xpraScan();
     xpraClipExpire();
+    xpraFilesFlush();
     if (xpraUI) {
 	xpraSendCursor(xpraUI);
 	if (!xpraUI->dead)
@@ -3517,6 +3524,8 @@ xpraSendHello(XpraClient *c, Bool listApps)
     xwKeyStr(b, "tightvnc", server);
     /* applications can be chosen; the ids are this process's */
     xwKeyInt(b, "tightvnc.apps", XPRA_APPS_VERSION);
+    /* files can be lent to it, if it says it takes them */
+    xwKeyInt(b, "tightvnc.files", XPRA_FILES_VERSION);
     xwKeyStr(b, "tightvnc.instance", xpraCore->instance);
     /* this relay: its build, which load of it, the file it came from */
     xwKeyStr(b, "tightvnc.relay", XVNCRELEASE " (build " XVNCBUILD ")");
@@ -3649,6 +3658,8 @@ xpraHandleHello(XpraClient *c, XwValue *p)
     }
     /* it chooses the applications it is shown */
     c->apps = xwBool(xwGet(caps, "tightvnc.apps"), 0);
+    /* it runs chanfs: programs here can lend it files */
+    c->files = xwInt(xwGet(caps, "tightvnc.files"), 0) >= XPRA_FILES_VERSION;
     xpraLabel(c, caps);
 
     xwStr(xwGet(caps, "request"), request, sizeof(request));
@@ -3716,7 +3727,7 @@ xpraDispatch(XpraClient *c, XwValue *p)
     if (!c->hello || c != xpraUI)
 	return;
 
-    if (xpraClipDispatch(p))
+    if (xpraClipDispatch(p) || xpraFilesDispatch(p))
 	return;
     if (xwIsStr(type, "damage-sequence")) {
 	/* seq, wid, width, height, decode time, message */
@@ -3994,6 +4005,7 @@ static void
 xpraRelease(void)
 {
     xpraClipRelease();
+    xpraFilesCloseAll();
     xpraForgetAll();
     /* what it chose was its own */
     xpraChooseNone(TRUE);
@@ -4056,6 +4068,416 @@ xpraReap(void)
 }
 
 
+/****************************************************************************/
+/*
+ * Files: a program in the session (xpra-player) lends the viewer a tree of
+ * files - to play a video that is here with a player there - as a chanfs
+ * provider (the libfuse fork's chanfs/ and include/chanfs_proto.h) whose
+ * messages go through the Xpra connection to the chanfs the viewer runs.
+ * Nothing is read here: no file is read in the X server, and the messages
+ * pass as they are.
+ *
+ * The program connects to the relay's files socket - abstract, named in
+ * the root window's _TIGHTVNC_FILES ("@NAME") - and sends one line,
+ * "chanfs1 PATH\n" (PATH: what the viewer is to play, may be empty).  The
+ * relay answers "ok N\n" (N: the channel) if the client attached takes
+ * files ("tightvnc.files" in its hello), else "no WHY\n", and closes.
+ * After "ok" bytes go both ways as they come:
+ *   to the client    ["chanfs-open", N, PATH], ["chanfs", N, bytes],
+ *                    ["chanfs-close", N] (the program has gone)
+ *   from the client  ["chanfs", N, bytes], ["chanfs-close", N]
+ * Only the server's own user may connect (SO_PEERCRED).  A channel is the
+ * attached client's: it closes when that client goes, and at a reload.
+ */
+
+#define XPRA_FILES_LINE		4200	/* bytes of the first line, at most */
+#define XPRA_FILES_CHUNK	(256 * 1024)	/* in one "chanfs" packet */
+#define XPRA_FILES_MAX_OUT	(16 * 1024 * 1024)	/* unwritten to a program */
+
+typedef struct _XpraChan {
+    struct _XpraChan *next;
+    int fd;
+    int id;
+    Bool open;				/* answered "ok" */
+    Bool dead;				/* closed; freed by xpraFilesReap */
+    XwBuf in;				/* the first line, until it is whole */
+    XwBuf out;				/* to be written, from outPos */
+    size_t outPos;
+} XpraChan;
+
+static int xpraFilesSock = -1;
+static char xpraFilesName[64];		/* abstract: no NUL in front here */
+static Bool xpraFilesShown;		/* in the root window's property */
+static XpraChan *xpraChans = NULL;
+static int xpraChanLast = 0;
+static Atom atomTIGHTVNC_FILES;
+
+static void
+xpraFilesWatch(int fd)
+{
+    FD_SET(fd, &xpraFds);
+    if (fd > xpraMaxFd)
+	xpraMaxFd = fd;
+}
+
+/* the files socket: from attach; nothing fails the relay if it cannot be */
+static void
+xpraFilesListen(void)
+{
+    struct sockaddr_un addr;
+    socklen_t len;
+    size_t n;
+    int fd;
+
+    snprintf(xpraFilesName, sizeof(xpraFilesName), "tightvnc-files-%s",
+	     xpraCore->instance);
+    n = strlen(xpraFilesName);
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path + 1, xpraFilesName, n);
+    len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || xpraCore->addFd(fd) < 0) {
+	rfbLog("xpra: no files socket: %s\n", fd < 0 ? strerror(errno) :
+	       "too many open files");
+	xpraFilesName[0] = '\0';
+	return;
+    }
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+	bind(fd, (struct sockaddr *)&addr, len) < 0 || listen(fd, 8) < 0) {
+	rfbLog("xpra: no files socket: %s\n", strerror(errno));
+	xpraCore->closeFd(fd);
+	xpraFilesName[0] = '\0';
+	return;
+    }
+    xpraFilesSock = fd;
+    xpraFilesShown = FALSE;
+    xpraFilesWatch(fd);
+}
+
+/* its name in the root window: once there is one, again after a reset */
+static void
+xpraFilesShow(void)
+{
+    char value[sizeof(xpraFilesName) + 1];
+
+    if (xpraFilesShown || !xpraFilesName[0] || screenInfo.numScreens < 1 ||
+	!WindowTable[0])
+	return;
+    sprintf(value, "@%s", xpraFilesName);
+    if (ChangeWindowProperty(WindowTable[0], atomTIGHTVNC_FILES, XA_STRING, 8,
+			     PropModeReplace, (unsigned long)strlen(value),
+			     (pointer)value, TRUE) == Success)
+	xpraFilesShown = TRUE;
+}
+
+static void
+xpraChanClose(XpraChan *ch, Bool tell)
+{
+    if (ch->dead)
+	return;
+    if (tell && ch->open && xpraUI && !xpraUI->dead && !xpraUI->closing) {
+	xpraBegin("chanfs-close");
+	xwPutInt(&xpraPkt, ch->id);
+	xpraSend(xpraUI);
+    }
+    ch->dead = TRUE;
+    FD_CLR(ch->fd, &xpraFds);
+    xpraCore->closeFd(ch->fd);
+    ch->fd = -1;
+}
+
+static void
+xpraFilesReap(void)
+{
+    XpraChan **prev = &xpraChans, *ch;
+
+    while ((ch = *prev)) {
+	if (!ch->dead) {
+	    prev = &ch->next;
+	    continue;
+	}
+	*prev = ch->next;
+	xwBufFree(&ch->in);
+	xwBufFree(&ch->out);
+	free(ch);
+    }
+}
+
+/* every channel: the client they were for has gone */
+static void
+xpraFilesCloseAll(void)
+{
+    XpraChan *ch;
+
+    for (ch = xpraChans; ch; ch = ch->next)
+	xpraChanClose(ch, FALSE);
+    xpraFilesReap();
+}
+
+static void
+xpraChanWrite(XpraChan *ch)
+{
+    while (!ch->dead && ch->outPos < ch->out.len) {
+	ssize_t n = send(ch->fd, (char *)ch->out.data + ch->outPos,
+			 ch->out.len - ch->outPos, MSG_NOSIGNAL);
+
+	if (n > 0)
+	    ch->outPos += (size_t)n;
+	else if (n < 0 && errno == EINTR)
+	    continue;
+	else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+	    break;
+	else {
+	    xpraChanClose(ch, TRUE);
+	    return;
+	}
+    }
+    if (ch->outPos >= ch->out.len) {
+	ch->out.len = 0;
+	ch->outPos = 0;
+    } else {
+	if (ch->outPos > 1024 * 1024) {
+	    xwBufConsume(&ch->out, ch->outPos);
+	    ch->outPos = 0;
+	}
+	xpraSchedule(XPRA_DEFER_MS);
+    }
+}
+
+static void
+xpraChanQueue(XpraChan *ch, const void *p, size_t n)
+{
+    if (ch->dead)
+	return;
+    if (ch->out.len - ch->outPos + n > XPRA_FILES_MAX_OUT) {
+	rfbLog("xpra: files channel %d: the program does not read\n", ch->id);
+	xpraChanClose(ch, TRUE);
+	return;
+    }
+    xwBufAppend(&ch->out, p, n);
+    if (ch->out.failed) {
+	xpraChanClose(ch, TRUE);
+	return;
+    }
+    xpraChanWrite(ch);
+}
+
+static void
+xpraFilesAccept(void)
+{
+    struct {				/* struct ucred, without _GNU_SOURCE */
+	int pid;
+	unsigned int uid, gid;
+    } cred;
+    socklen_t credLen = sizeof(cred);
+    XpraChan *ch;
+    int fd = accept(xpraFilesSock, NULL, NULL);
+
+    if (fd < 0 || xpraCore->addFd(fd) < 0)
+	return;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &credLen) < 0 ||
+	credLen < sizeof(cred) || cred.uid != (unsigned int)getuid() ||
+	fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+	!(ch = (XpraChan *)calloc(1, sizeof(XpraChan)))) {
+	xpraCore->closeFd(fd);
+	return;
+    }
+    ch->fd = fd;
+    xwBufInit(&ch->in);
+    xwBufInit(&ch->out);
+    ch->next = xpraChans;
+    xpraChans = ch;
+    xpraFilesWatch(fd);
+}
+
+/* bytes from the program, after "ok": to the client as they are */
+static void
+xpraChanForward(XpraChan *ch, const unsigned char *p, size_t n)
+{
+    while (n > 0 && !ch->dead) {
+	size_t k = n < XPRA_FILES_CHUNK ? n : XPRA_FILES_CHUNK;
+
+	if (!xpraUI || xpraUI->dead || xpraUI->closing) {
+	    xpraChanClose(ch, FALSE);
+	    return;
+	}
+	xpraBegin("chanfs");
+	xwPutInt(&xpraPkt, ch->id);
+	xwPutBytes(&xpraPkt, p, k);
+	xpraSend(xpraUI);
+	p += k;
+	n -= k;
+    }
+}
+
+/* the first line, whole: ch->in has it, and perhaps what came after it */
+static void
+xpraChanFirstLine(XpraChan *ch, size_t lineLen)
+{
+    const char *line = (const char *)ch->in.data;
+    const char *why = NULL;
+    char reply[64];
+    size_t pathLen;
+
+    if (lineLen < 7 || strncmp(line, "chanfs1", 7) != 0 ||
+	(lineLen > 7 && line[7] != ' '))
+	why = "not a chanfs channel";
+    else if (!xpraUI || xpraUI->dead || xpraUI->closing)
+	why = "no Xpra client is attached";
+    else if (!xpraUI->files)
+	why = "the Xpra client attached does not take files";
+    if (why) {
+	snprintf(reply, sizeof(reply), "no %s\n", why);
+	send(ch->fd, reply, strlen(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
+	xpraChanClose(ch, FALSE);
+	return;
+    }
+    if (++xpraChanLast <= 0)
+	xpraChanLast = 1;
+    ch->id = xpraChanLast;
+    ch->open = TRUE;
+    pathLen = lineLen > 8 ? lineLen - 8 : 0;
+    xpraBegin("chanfs-open");
+    xwPutInt(&xpraPkt, ch->id);
+    if (xpraValidUtf8((const unsigned char *)line + 8, pathLen))
+	xwPutStrN(&xpraPkt, line + 8, pathLen);
+    else
+	xwPutBytes(&xpraPkt, line + 8, pathLen);
+    xpraSend(xpraUI);
+    rfbLog("xpra: files channel %d to %s\n", ch->id, xpraUI->name);
+    snprintf(reply, sizeof(reply), "ok %d\n", ch->id);
+    xpraChanQueue(ch, reply, strlen(reply));
+    /* what came with the line is the program's first message */
+    if (!ch->dead && ch->in.len > lineLen + 1)
+	xpraChanForward(ch, ch->in.data + lineLen + 1, ch->in.len - lineLen - 1);
+    xwBufFree(&ch->in);
+}
+
+static void
+xpraChanRead(XpraChan *ch)
+{
+    static unsigned char buf[XPRA_FILES_CHUNK];
+    size_t got = 0;
+
+    while (!ch->dead && got < XPRA_READ_AT_ONCE) {
+	ssize_t n;
+
+	if (ch->open) {
+	    n = recv(ch->fd, buf, sizeof(buf), 0);
+	} else {
+	    if (!xwBufReserve(&ch->in, XPRA_FILES_LINE)) {
+		xpraChanClose(ch, FALSE);
+		return;
+	    }
+	    n = recv(ch->fd, (char *)ch->in.data + ch->in.len,
+		     XPRA_FILES_LINE - ch->in.len, 0);
+	}
+	if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
+		       errno != EWOULDBLOCK)) {
+	    xpraChanClose(ch, TRUE);
+	    return;
+	}
+	if (n < 0) {
+	    if (errno == EINTR)
+		continue;
+	    return;
+	}
+	got += (size_t)n;
+	if (ch->open) {
+	    xpraChanForward(ch, buf, (size_t)n);
+	} else {
+	    unsigned char *nl;
+
+	    ch->in.len += (size_t)n;
+	    nl = memchr(ch->in.data, '\n', ch->in.len);
+	    if (nl)
+		xpraChanFirstLine(ch, (size_t)(nl - ch->in.data));
+	    else if (ch->in.len >= XPRA_FILES_LINE)
+		xpraChanClose(ch, FALSE);
+	}
+    }
+    if (xpraUI && !xpraUI->dead)
+	xpraWrite(xpraUI);
+}
+
+static XpraChan *
+xpraFindChan(long long id)
+{
+    XpraChan *ch;
+
+    for (ch = xpraChans; ch; ch = ch->next)
+	if (!ch->dead && ch->open && ch->id == id)
+	    return ch;
+    return NULL;
+}
+
+/* a packet of the files' from the client attached? */
+static Bool
+xpraFilesDispatch(XwValue *p)
+{
+    XwValue *type = xwItem(p, 0);
+    XpraChan *ch;
+
+    if (xwIsStr(type, "chanfs")) {
+	XwValue *v = xwItem(p, 2);
+
+	ch = xpraFindChan(xwInt(xwItem(p, 1), 0));
+	if (ch && v && (v->type == XW_BYTES || v->type == XW_STR))
+	    xpraChanQueue(ch, v->s, v->n);
+	return TRUE;
+    }
+    if (xwIsStr(type, "chanfs-close")) {
+	ch = xpraFindChan(xwInt(xwItem(p, 1), 0));
+	if (ch)
+	    xpraChanClose(ch, FALSE);
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* from the timer: what could not be written yet */
+static void
+xpraFilesFlush(void)
+{
+    XpraChan *ch;
+
+    for (ch = xpraChans; ch; ch = ch->next)
+	if (!ch->dead && ch->outPos < ch->out.len)
+	    xpraChanWrite(ch);
+}
+
+/* from xpraModCheckFds, with the select's answer */
+static void
+xpraFilesCheck(fd_set *fds)
+{
+    XpraChan *ch;
+
+    if (xpraFilesSock >= 0 && FD_ISSET(xpraFilesSock, fds))
+	xpraFilesAccept();
+    for (ch = xpraChans; ch; ch = ch->next)
+	if (!ch->dead && ch->fd >= 0 && FD_ISSET(ch->fd, fds))
+	    xpraChanRead(ch);
+    xpraFilesReap();
+}
+
+/* at detach: the socket and its name go (the next image makes them again) */
+static void
+xpraFilesStop(void)
+{
+    xpraFilesCloseAll();
+    if (xpraFilesSock >= 0) {
+	FD_CLR(xpraFilesSock, &xpraFds);
+	xpraCore->closeFd(xpraFilesSock);
+	xpraFilesSock = -1;
+    }
+    if (xpraFilesShown && screenInfo.numScreens > 0 && WindowTable[0])
+	DeleteProperty(WindowTable[0], atomTIGHTVNC_FILES);
+    xpraFilesShown = FALSE;
+    xpraFilesName[0] = '\0';
+}
+
+
 /* called (through the core) from ProcessInputEvents */
 static void
 xpraModCheckFds(void)
@@ -4067,6 +4489,7 @@ xpraModCheckFds(void)
 
     if (xpraMaxFd < 0 || xpraBusy)
 	return;
+    xpraFilesShow();
     memcpy((char *)&fds, (char *)&xpraFds, sizeof(fd_set));
     tv.tv_sec = 0;
     tv.tv_usec = 0;
@@ -4083,6 +4506,7 @@ xpraModCheckFds(void)
 	if (!c->dead && c->sock >= 0 && FD_ISSET(c->sock, &fds))
 	    xpraRead(c);
     }
+    xpraFilesCheck(&fds);
     xpraReap();
     xpraBusy = FALSE;
 }
@@ -4112,6 +4536,7 @@ xpraAtoms(void)
     atomTYPE_NORMAL = XPRA_ATOM("_NET_WM_WINDOW_TYPE_NORMAL");
     atomTYPE_DIALOG = XPRA_ATOM("_NET_WM_WINDOW_TYPE_DIALOG");
     atomCOMPOUND_TEXT = XPRA_ATOM("COMPOUND_TEXT");
+    atomTIGHTVNC_FILES = XPRA_ATOM("_TIGHTVNC_FILES");
 }
 
 /*
@@ -4232,6 +4657,7 @@ xpraModAttach(XpraHandover *h)
     xpraUI = NULL;
     xpraClipOn = FALSE;
     xpraAllChosen = TRUE;
+    xpraFilesListen();
 }
 
 /*
@@ -4311,6 +4737,7 @@ xpraModDetach(XpraHandover *h)
 	c->dead = TRUE;
     }
     xpraReap();
+    xpraFilesStop();
 
     xpraCore->timerCancel();
     xpraTimerSet = FALSE;
@@ -4346,6 +4773,8 @@ xpraModGeneration(void)
     }
     xpraAtoms();
     xpraClipInit();
+    /* the root window is new: its name goes in again */
+    xpraFilesShown = FALSE;
 }
 
 /* the screen exists, see rfbScreenInit */

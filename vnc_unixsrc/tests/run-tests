@@ -3787,6 +3787,138 @@ def loaded_line(srv):
         return next((line for line in f if "xpra: relay loaded from " in line), "")
 
 
+def files_name(srv):
+    """The relay's files socket (abstract), as the root window's _TIGHTVNC_FILES names it; None if not."""
+    out = srv.output("xprop", "-root", "_TIGHTVNC_FILES")
+    m = re.search(r'^_TIGHTVNC_FILES\(STRING\) = "@([\w.-]+)"', out, re.M)
+    return m.group(1) if m else None
+
+
+class FilesProgram:
+    """A program in the session lending files: connected to the relay's files socket, its first line sent."""
+
+    def __init__(self, name, line):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(5)
+        self.sock.connect("\0" + name)
+        self.sock.sendall(line)
+        self.buf = b""
+
+    def line(self):
+        while b"\n" not in self.buf:
+            got = self.sock.recv(4096)
+            if not got:
+                return None
+            self.buf += got
+        l, self.buf = self.buf.split(b"\n", 1)
+        return l.decode()
+
+    def read(self, n):
+        while len(self.buf) < n:
+            got = self.sock.recv(65536)
+            if not got:
+                break
+            self.buf += got
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+    def at_end(self):
+        try:
+            return self.sock.recv(1) == b""
+        except socket.timeout:
+            return False
+
+    def close(self):
+        self.sock.close()
+
+
+def chanfs_bytes(c, chan):
+    return b"".join(p[2] for p in c.packets if p[0] == "chanfs" and p[1] == chan)
+
+
+def test_files(start, ctx):
+    """files lent (xpra-player): "no" with no client, or one not taking files, or a line that is not chanfs1;
+    with one that takes them "ok N", chanfs-open with the path, and bytes both ways as they are, in pieces;
+    either side's end closes the other's, and a client that goes closes every channel"""
+    need("xprop")
+    srv = start()
+    name = wait_for(lambda: files_name(srv), 10)
+    expect(name and name.startswith("tightvnc-files-"), "_TIGHTVNC_FILES: %r" % name)
+
+    p = FilesProgram(name, b"chanfs1 /a\n")
+    expect(p.line() == "no no Xpra client is attached", "with no client: %r" % p.buf)
+    expect(p.at_end(), "not closed after no")
+    c = srv.client()
+    c.attach()
+    expect(c.server.get("tightvnc.files") == 1, "the hello's tightvnc.files: %r" % c.server.get("tightvnc.files"))
+    p = FilesProgram(name, b"chanfs1 /a\n")
+    expect(p.line() == "no the Xpra client attached does not take files", "a client not taking files: %r" % p.buf)
+    expect(not any(q[0].startswith("chanfs") for q in c.packets), "it was sent chanfs packets")
+    c.close()
+
+    c = srv.client()
+    c.attach(**{"tightvnc.files": 1})
+    p = FilesProgram(name, b"GET / HTTP/1.0\n")
+    expect(p.line() == "no not a chanfs channel", "another protocol: %r" % p.buf)
+    # what comes after the line, in the same write, is the program's first bytes
+    p = FilesProgram(name, "chanfs1 /films/a film é.mkv\n".encode() + b"first")
+    l = p.line()
+    expect(l and re.match(r"^ok \d+$", l), "a client taking files: %r" % l)
+    chan = int(l.split()[1])
+    expect(c.pump(5, lambda c: chanfs_bytes(c, chan) == b"first"), "the first bytes: %r" % chanfs_bytes(c, chan))
+    opened = [q for q in c.packets if q[0] == "chanfs-open"]
+    expect(len(opened) == 1 and opened[0][1] == chan and opened[0][2] == "/films/a film é.mkv",
+           "chanfs-open: %r" % opened)
+    # 3 MiB from the program: whole, in order, no packet over 256 KiB
+    big = os.urandom(3 << 20)
+    threading.Thread(target=p.sock.sendall, args=(big,), daemon=True).start()
+    expect(c.pump(20, lambda c: len(chanfs_bytes(c, chan)) >= len(big) + 5), "3 MiB: %d bytes came" %
+           len(chanfs_bytes(c, chan)))
+    expect(chanfs_bytes(c, chan) == b"first" + big, "the bytes are not those sent")
+    sizes = [len(q[2]) for q in c.packets if q[0] == "chanfs"]
+    expect(max(sizes) <= 256 << 10, "a chanfs packet of %d bytes" % max(sizes))
+    # from the client, to the program
+    c.send("chanfs", chan, b"x" * 100000)
+    c.send("chanfs", chan + 1000, b"for no channel")
+    expect(p.read(100000) == b"x" * 100000, "the client's bytes did not reach the program")
+    # the client closes it: the program's end
+    c.send("chanfs-close", chan)
+    c.pump(0.5)
+    expect(p.at_end(), "chanfs-close did not close the program's socket")
+
+    # the program goes: the client is told
+    p2 = FilesProgram(name, b"chanfs1 \n")
+    chan2 = int(p2.line().split()[1])
+    expect(chan2 != chan, "the channel number %d again" % chan)
+    expect(c.pump(5, lambda c: any(q[0] == "chanfs-open" and q[1] == chan2 and q[2] == "" for q in c.packets)),
+           "no chanfs-open with an empty path")
+    p2.close()
+    expect(c.pump(5, lambda c: ["chanfs-close", chan2] in [list(q) for q in c.packets]),
+           "no chanfs-close when the program went")
+
+    # the client goes: every channel with it; a new client is not given them
+    p3 = FilesProgram(name, b"chanfs1 /b\n")
+    expect(p3.line().startswith("ok "), "a third channel")
+    c.close()
+    expect(wait_for(p3.at_end, 10), "the program's socket stayed open after the client went")
+    c2 = srv.client()
+    c2.attach(**{"tightvnc.files": 1})
+    c2.pump(0.5)
+    expect(not any(q[0].startswith("chanfs") for q in c2.packets), "a new client was sent chanfs packets")
+
+    # still there after a reload, and still the server's
+    line = reload(srv)
+    expect("relay reloaded" in line, "reload: %s" % line)
+    c2.close()
+    c3 = srv.client()
+    c3.attach(**{"tightvnc.files": 1})
+    name2 = wait_for(lambda: files_name(srv), 10)
+    expect(name2 == name, "after a reload: %r (before: %r)" % (name2, name))
+    p4 = FilesProgram(name2, b"chanfs1 /c\n")
+    expect((p4.line() or "").startswith("ok "), "no channel after a reload")
+    expect(srv.alive(), "the server died: %s" % srv.tail())
+
+
 def test_relay_identity(start, ctx):
     """the relay comes from -xpramodule or beside the server; the hello says the server's build and the relay's"""
     server = server_build(ctx.xvnc)

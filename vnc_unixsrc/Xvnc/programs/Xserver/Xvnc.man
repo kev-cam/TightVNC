@@ -216,6 +216,24 @@ and give cut text through the cut buffer, as before.)
 .PP
 Not supported: sound, the bell, and the lossy picture encodings (windows
 are sent losslessly, compressed with LZ4).
+.SH LENDING FILES
+A program in the desktop can lend the Xpra client files to read, as
+xpra\-tools'
+.B xpra\-player
+does to have a video played where the desktop is viewed (the client,
+\fBxpra\-view\fR, mounts them with the libfuse fork's \fBchanfs\fR).
+The relay listens on an abstract unix socket, named (with an \fB@\fR in
+front) in the root window's \fB_TIGHTVNC_FILES\fR property, which only the
+server's own user can connect to.
+The program sends one line, \fBchanfs1\fR \fIPATH\fR (what the client is
+to play, perhaps nothing).
+If the client attached said \fBtightvnc.files\fR in its hello, the relay
+answers \fBok\fR \fIN\fR and from then on passes the bytes both ways as
+they are, in \fBchanfs\-open\fR, \fBchanfs\fR and \fBchanfs\-close\fR
+packets; it reads nothing of them, and no file is read in the server.
+Otherwise it answers \fBno\fR and why, and closes.
+A channel closes when either end closes it, when its client goes, and when
+the relay is reloaded.
 .SH CHOOSING APPLICATIONS
 An Xpra client can be shown some of the desktop's applications instead
 of all of them.  An application is an X client connection: a program, or

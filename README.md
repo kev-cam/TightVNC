@@ -204,6 +204,19 @@ first window, or one that lives in the system tray. The TCP port answers
 the list to any local user, as it lets any local user take the session
 over.
 
+**Lending files.** A program in the desktop can lend the Xpra client
+files to read: xpra-tools' `xpra-player FILE` has a video played by the
+player where the desktop is viewed, through `xpra-view` and a `chanfs`
+there (the libfuse fork's), which mounts what is lent as ordinary files,
+read as they are played. The relay listens on an abstract unix socket,
+named in the root window's `_TIGHTVNC_FILES`, which only the server's own
+user can connect to; a program sends one line (`chanfs1 PATH`), and if the
+client attached said `tightvnc.files` in its hello, the relay answers
+`ok N` and passes the bytes both ways in `chanfs` packets, reading
+nothing of them (no file is read in the X server). Otherwise it answers
+`no WHY`, and xpra-player plays the file in the desktop. A channel
+closes when either end closes it, and with the client.
+
 Not there yet: the bell, lossy encodings (windows are sent losslessly,
 LZ4 compressed), authentication on the TCP port.
 
