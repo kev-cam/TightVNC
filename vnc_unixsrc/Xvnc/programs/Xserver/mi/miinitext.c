@@ -158,6 +158,9 @@ extern void XFree86DGAExtensionInit(INITARGS);
 #ifdef DPMSExtension
 extern void DPMSExtensionInit(INITARGS);
 #endif
+#ifdef XFIXES
+extern void XFixesExtensionInit(INITARGS);
+#endif
 #ifdef GLXEXT
 #ifndef GLX_MODULE
 extern void GlxExtensionInit(INITARGS);
@@ -180,6 +183,9 @@ InitExtensions(argc, argv)
 #endif
 #ifdef SHAPE
     ShapeExtensionInit();
+#endif
+#ifdef XFIXES
+    XFixesExtensionInit();
 #endif
 #ifdef MITSHM
     ShmExtensionInit();

@@ -87,6 +87,17 @@ extern char *ConnectionInfo;
 
 Selection *CurrentSelections;
 int NumCurrentSelections;
+CallbackListPtr SelectionCallback = NULL;
+
+static void
+CallSelectionCallback(Selection *pSel, SelectionCallbackKind kind)
+{
+    SelectionInfoRec info;
+
+    info.selection = pSel;
+    info.kind = kind;
+    CallCallbacks(&SelectionCallback, &info);
+}
 
 extern CARD32 defaultScreenSaverTime;
 extern CARD32 defaultScreenSaverInterval;
@@ -885,6 +896,8 @@ ProcSetSelectionOwner(client)
 	CurrentSelections[i].window = stuff->window;
 	CurrentSelections[i].pWin = pWin;
 	CurrentSelections[i].client = (pWin ? client : NullClient);
+	if (SelectionCallback)
+	    CallSelectionCallback(&CurrentSelections[i], SelectionSetOwner);
 	return (client->noClientException);
     }
     else 
@@ -3926,6 +3939,9 @@ DeleteWindowFromAnySelections(pWin)
     for (i = 0; i< NumCurrentSelections; i++)
         if (CurrentSelections[i].pWin == pWin)
         {
+	    if (SelectionCallback)
+		CallSelectionCallback(&CurrentSelections[i],
+				      SelectionWindowDestroy);
             CurrentSelections[i].pWin = (WindowPtr)NULL;
             CurrentSelections[i].window = None;
 	    CurrentSelections[i].client = NullClient;
@@ -3941,6 +3957,9 @@ DeleteClientFromAnySelections(client)
     for (i = 0; i< NumCurrentSelections; i++)
         if (CurrentSelections[i].client == client)
         {
+	    if (SelectionCallback)
+		CallSelectionCallback(&CurrentSelections[i],
+				      SelectionClientClose);
             CurrentSelections[i].pWin = (WindowPtr)NULL;
             CurrentSelections[i].window = None;
 	    CurrentSelections[i].client = NullClient;

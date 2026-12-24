@@ -2052,6 +2052,21 @@ def test_big_images(start, ctx):
         expect(rc == 0, "bigimage %s: exit status %d" % (mode, rc))
 
 
+
+def test_xfixes(start, ctx):
+    """XFIXES: selection owners told (GTK's Paste), regions, the pointer's image"""
+    need("cc")
+    exe = os.path.join(ctx.dir, "xfixes")
+    r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "xfixes.c"), "-lXfixes", "-lX11"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Skip("tests/xfixes.c does not compile here (libxfixes-dev?): " + r.stderr[-200:])
+    srv = start()
+    out = subprocess.run([exe], env=srv.env(), capture_output=True,
+                         text=True, timeout=60)
+    expect(srv.alive(), "the server died: " + srv.tail())
+    expect(out.returncode == 0, "xfixes (status %d):\n%s%s" % (out.returncode, out.stdout, out.stderr))
+
 def test_bad_input(start, ctx):
     """nothing a client sends stops the server"""
     need("xclock")

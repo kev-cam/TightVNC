@@ -64,6 +64,20 @@ typedef struct _Selection {
     ClientPtr client;
 } Selection;
 
+/* told whenever a selection changes owner or loses it (XFIXES) */
+typedef enum {
+    SelectionSetOwner,
+    SelectionWindowDestroy,
+    SelectionClientClose
+} SelectionCallbackKind;
+
+typedef struct {
+    struct _Selection	    *selection;
+    SelectionCallbackKind   kind;
+} SelectionInfoRec;
+
+extern CallbackListPtr SelectionCallback;
+
 #endif /* SELECTION_H */
 
 

@@ -175,13 +175,10 @@ through `CUT_BUFFER0` as before: there, only programs that use the cut
 buffer, such as xterm, exchange text with the viewer; GTK programs such as
 mate-terminal do not.
 
-This X server has no XFIXES extension either, which GTK applications use
-to hear that the clipboard has changed. Running inside it, they do not
-notice a copy made after they started, wherever it was made: a Paste menu
-item (and the shortcut that goes with it, as Ctrl+Shift+V in
-mate-terminal) can stay greyed out, while Ctrl+V in a text field, a
-middle click, and the Paste of mate-terminal's right-click menu (which
-looks again each time it opens) still paste.
+The server has XFIXES (version 4): GTK applications hear that the
+clipboard has changed, wherever the copy was made, so their Paste menus
+and shortcuts follow it; screen sharing and the like can ask for the
+pointer's image, and regions and cursor names are there too.
 
 **Choosing applications.** A client can be shown some of the desktop's
 applications instead of all of them, which is what `xpra-view --app` and

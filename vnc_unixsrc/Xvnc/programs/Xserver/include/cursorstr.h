@@ -64,6 +64,9 @@ typedef struct _CursorBits {
     unsigned short width, height, xhot, yhot;	/* metrics */
     int refcnt;					/* can be shared */
     pointer devPriv[MAXSCREENS];		/* set by pScr->RealizeCursor*/
+#ifdef ARGB_CURSOR
+    CARD32 *argb;			/* full-colour alpha blended */
+#endif
 } CursorBits, *CursorBitsPtr;
 
 typedef struct _Cursor {
@@ -72,6 +75,8 @@ typedef struct _Cursor {
     unsigned short backRed, backGreen, backBlue; /* device-independent color */
     int refcnt;
     pointer devPriv[MAXSCREENS];		/* set by pScr->RealizeCursor*/
+    CARD32 serialNumber;		/* (XFIXES) */
+    Atom name;				/* (XFIXES) */
 } CursorRec;
 
 typedef struct _CursorMetric {

@@ -1,6 +1,6 @@
-DEFS += -DSHAPE -DSTATIC_COLOR -DAVOID_GLYPHBLT -DPIXPRIV -DMITMISC -DXTEST -DXSYNC -DXCMISC -DMITSHM -DBIGREQS -DGLX_MODULE # -DGCCUSESGAS # <- Only required for assembler optimization which has been disabled in Makefile.cfb-common
-LIBS = dix/libdix.a os/libos.a ../../lib/Xau/libXau.a ../../lib/Xdmcp/libXdmcp.a ../../lib/font/libfont.a  hw/vnc/libvnc.a ../../../libvncauth/libvncauth.a cfb/libcfb.a cfb16/libcfb.a cfb24/libcfb.a cfb32/libcfb.a mfb/libmfb.a dix/libxpstubs.a mi/libmi.a Xext/libext.a -lm -lz -ljpeg
-SUBDIRS = dix os mi Xext mfb cfb cfb16 cfb24 cfb32 hw/vnc
+DEFS += -DXFIXES -DARGB_CURSOR -DSHAPE  -DSTATIC_COLOR -DAVOID_GLYPHBLT -DPIXPRIV -DMITMISC -DXTEST -DXSYNC -DXCMISC -DMITSHM -DBIGREQS -DGLX_MODULE # -DGCCUSESGAS # <- Only required for assembler optimization which has been disabled in Makefile.cfb-common
+LIBS = dix/libdix.a os/libos.a ../../lib/Xau/libXau.a ../../lib/Xdmcp/libXdmcp.a ../../lib/font/libfont.a  hw/vnc/libvnc.a ../../../libvncauth/libvncauth.a cfb/libcfb.a cfb16/libcfb.a cfb24/libcfb.a cfb32/libcfb.a mfb/libmfb.a dix/libxpstubs.a mi/libmi.a Xext/libext.a xfixes/libxfixes.a  -lm -lz -ljpeg
+SUBDIRS = dix os mi Xext xfixes  mfb cfb cfb16 cfb24 cfb32 hw/vnc
 
 all: Xvnc
 
@@ -8,7 +8,7 @@ all: Xvnc
 # loads (hw/vnc/xpra-relay.so), and relay.ldflags (a response file of
 # --require-defined) pulls in each one it needs that nothing else does.
 Xvnc: $(SUBDIRS)
-	$(CC) $(LDFLAGS) -Wl,--export-dynamic @hw/vnc/relay.ldflags -o $@ $(LIBS)
+	$(CC) $(LDFLAGS) -Wl,--export-dynamic @hw/vnc/relay.ldflags -o $@ -Wl,--start-group $(LIBS) -Wl,--end-group
 
 cfb16 cfb24 cfb32: cfb
 

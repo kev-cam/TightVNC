@@ -81,6 +81,9 @@ FreeCursorBits(bits)
 	return;
     xfree(bits->source);
     xfree(bits->mask);
+#ifdef ARGB_CURSOR
+    xfree(bits->argb);
+#endif
     if (bits->refcnt == 0)
     {
 	register GlyphSharePtr *prev, this;
@@ -130,11 +133,30 @@ FreeCursor(value, cid)
  * does nothing about the resource table, just creates the data structure.
  * does not copy the src and mask bits
  */
-CursorPtr 
+static CARD32 cursorSerial;
+
+CursorPtr
 AllocCursor(psrcbits, pmaskbits, cm,
 	    foreRed, foreGreen, foreBlue, backRed, backGreen, backBlue)
     unsigned char *	psrcbits;		/* server-defined padding */
     unsigned char *	pmaskbits;		/* server-defined padding */
+    CursorMetricPtr	cm;
+    unsigned		foreRed, foreGreen, foreBlue;
+    unsigned		backRed, backGreen, backBlue;
+{
+    return AllocCursorARGB(psrcbits, pmaskbits, NULL, cm,
+			   foreRed, foreGreen, foreBlue,
+			   backRed, backGreen, backBlue);
+}
+
+/* the same, with (RENDER) a full-colour picture of it, in its own memory
+   given over to the cursor, besides the two bitmaps */
+CursorPtr
+AllocCursorARGB(psrcbits, pmaskbits, argb, cm,
+	    foreRed, foreGreen, foreBlue, backRed, backGreen, backBlue)
+    unsigned char *	psrcbits;		/* server-defined padding */
+    unsigned char *	pmaskbits;		/* server-defined padding */
+    CARD32 *		argb;
     CursorMetricPtr	cm;
     unsigned		foreRed, foreGreen, foreBlue;
     unsigned		backRed, backGreen, backBlue;
@@ -149,6 +171,7 @@ AllocCursor(psrcbits, pmaskbits, cm,
     {
 	xfree(psrcbits);
 	xfree(pmaskbits);
+	xfree(argb);
 	return (CursorPtr)NULL;
     }
     bits = (CursorBitsPtr)((char *)pCurs + sizeof(CursorRec));
@@ -159,9 +182,14 @@ AllocCursor(psrcbits, pmaskbits, cm,
     bits->xhot = cm->xhot;
     bits->yhot = cm->yhot;
     bits->refcnt = -1;
+#ifdef ARGB_CURSOR
+    bits->argb = argb;
+#endif
 
     pCurs->bits = bits;
-    pCurs->refcnt = 1;		
+    pCurs->refcnt = 1;
+    pCurs->serialNumber = ++cursorSerial;
+    pCurs->name = None;		
 
     pCurs->foreRed = foreRed;
     pCurs->foreGreen = foreGreen;
@@ -312,6 +340,9 @@ AllocGlyphCursor(source, sourceChar, mask, maskChar,
 	bits->height = cm.height;
 	bits->xhot = cm.xhot;
 	bits->yhot = cm.yhot;
+#ifdef ARGB_CURSOR
+	bits->argb = NULL;
+#endif
 	if (sourcefont != maskfont)
 	    bits->refcnt = -1;
 	else
@@ -334,6 +365,8 @@ AllocGlyphCursor(source, sourceChar, mask, maskChar,
     }
     pCurs->bits = bits;
     pCurs->refcnt = 1;
+    pCurs->serialNumber = ++cursorSerial;
+    pCurs->name = None;
 
     pCurs->foreRed = foreRed;
     pCurs->foreGreen = foreGreen;
