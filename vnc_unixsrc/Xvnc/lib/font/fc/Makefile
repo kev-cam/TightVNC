@@ -3,7 +3,7 @@ OBJS = $(SRCS:.c=.o)
 INCS = -I../../../include/fonts -I../../../exports/include -I../include
 DEFS +=
 
-XTRANS_INCS = -I../../xtrans
+XTRANS_INCS = -I../../xtrans -I../../../exports/include
 XTRANS_DEFS = -DUNIXCONN -DTCPCONN -DFONT_t -DTRANS_CLIENT -DTRANS_SERVER -DTRANS_REOPEN
 
 all: $(OBJS)

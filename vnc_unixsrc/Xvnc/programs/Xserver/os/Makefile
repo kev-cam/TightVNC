@@ -3,7 +3,7 @@ OBJS = $(SRCS:.c=.o)
 INCS = -I. -I../include -I../../../exports/include/X11 -I../../../include/extensions -I../../../lib/Xau -I../lbx -I../../../exports/include
 DEFS += -DHASXDMAUTH -DDDXOSINIT -DSERVER_LOCK -DDDXOSFATALERROR -DDDXTIME -DPART_NET -DUSE_RGB_TXT -DXDMCP -DXSERV_t -DTRANS_SERVER -DUNIXCONN -DTCPCONN
 
-XTRANS_INCS = -I../include -I../../../include -I../../../lib/xtrans
+XTRANS_INCS = -I../include -I../../../include -I../../../lib/xtrans -I../../../exports/include
 XTRANS_DEFS =
 
 all: libos.a

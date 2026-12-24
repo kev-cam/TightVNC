@@ -1,6 +1,6 @@
 SRCS = atom.c colormap.c cursor.c devices.c dispatch.c dixutils.c events.c extension.c gc.c globals.c glyphcurs.c grabs.c main.c property.c resource.c swaprep.c swapreq.c tables.c window.c initatoms.c dixfonts.c privates.c pixmap.c
 OBJS = $(SRCS:.c=.o)
-INCS = -I../include -I../../../exports/include/X11 -I../../../include/fonts -I../../../include/extensions
+INCS = -I../include -I../../../exports/include/X11 -I../../../include/fonts -I../../../include/extensions -I../../../exports/include
 DEFS +=
 
 XPSRCS = xpstubs.c
