@@ -159,6 +159,8 @@ window is visible, and only that part can be sent.
   generous `-geometry` (the framebuffer costs four bytes a pixel).
 - Under a window manager the windows stay where they are. The one given
   the focus is raised, and what was covered arrives as it is repainted.
+  One that goes to another page or desk of the window manager, or is
+  minimised, comes back where the client last had it.
 - A window cannot be made larger than the screen.
 
 The pointer takes the shape the application gives it.

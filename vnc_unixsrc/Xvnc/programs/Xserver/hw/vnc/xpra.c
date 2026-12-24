@@ -155,7 +155,7 @@ typedef struct _XpraWin {
     Bool mapped;		/* the client is showing it */
     Bool refresh;		/* send all of it */
     int cx, cy;			/* where the client has it */
-    Bool haveClientPos;
+    Bool haveClientPos;		/* ...kept while it is away (xpraAway) */
     int cw, ch;			/* the size the client has it at */
     CARD32 quietUntil;		/* no size news to the client before this */
     unsigned long metaHash;
@@ -1190,6 +1190,9 @@ xpraPutMetadata(XwBuf *b, XpraWin *win, WindowPtr pApp)
 
     if (win->or)
 	xwKeyBool(b, "override-redirect", 1);
+    else if (!win->sent && win->haveClientPos)
+	/* back from away, to where the client had it (xpraClientPosition) */
+	xwKeyBool(b, "set-initial-position", 1);
 
     /* who made it: its application, the process (what stock xpra means) */
     if (app)
@@ -1250,7 +1253,14 @@ xpraPutMetadata(XwBuf *b, XpraWin *win, WindowPtr pApp)
     xwClose(b);
 }
 
-/* where the client should put a window */
+/*
+ * Where the client should put a window: where it is on the screen, or for
+ * a popup, as far from the window it belongs to as on the screen.  A
+ * window that comes back from away (xpraAway: another page or desk of the
+ * window manager, minimised) goes where the client last had it: the client
+ * is never told of a shown window's moves on the screen here, so where it
+ * has one is the user's, as it would have stayed had it not gone away.
+ */
 static void
 xpraClientPosition(XpraWin *win, int *px, int *py)
 {
@@ -1258,7 +1268,10 @@ xpraClientPosition(XpraWin *win, int *px, int *py)
 
     *px = win->x;
     *py = win->y;
-    if (parent && parent->haveClientPos) {
+    if (!win->or && win->haveClientPos) {
+	*px = win->cx;
+	*py = win->cy;
+    } else if (parent && parent->haveClientPos) {
 	*px = parent->cx + (win->x - parent->x);
 	*py = parent->cy + (win->y - parent->y);
     }
@@ -1355,6 +1368,26 @@ xpraUnsend(XpraWin *win)
     win->quietUntil = 0;
     win->metaHash = 0;
     win->parentWid = 0;
+}
+
+/*
+ * A window sent that is no longer on the screen but still there: on
+ * another page of the window manager (moved off the screen), on another
+ * desk or minimised (unmapped).  The client is told it has gone, as for
+ * xpraUnsend, but where the client had it is kept, for when it comes back
+ * with a new wid (xpraClientPosition).  One that is not sent is left be.
+ */
+static void
+xpraAway(XpraWin *win)
+{
+    Bool have = win->haveClientPos;
+    int cx = win->cx, cy = win->cy;
+
+    if (win->sent)
+	xpraUnsend(win);
+    win->haveClientPos = have;
+    win->cx = cx;
+    win->cy = cy;
 }
 
 /* the rectangle a top level window takes up, border included */
@@ -1851,7 +1884,17 @@ xpraScan(void)
 
     for (win = xpraWins; win; win = next) {
 	next = win->next;
-	if (!win->seen)
+	if (win->seen)
+	    continue;
+	/*
+	 * Not on the screen.  A popup, or a window that is no more (or
+	 * whose XID another application has now), is forgotten; one that
+	 * is only away waits for its return.
+	 */
+	pApp = win->or ? NULL : xpraLookup(win->xid);
+	if (pApp && xpraAppAt(pApp) && xpraAppAt(pApp)->id == win->app)
+	    xpraAway(win);
+	else
 	    xpraForget(win);
     }
 

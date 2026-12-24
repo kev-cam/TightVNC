@@ -2306,6 +2306,66 @@ def test_window_manager(start, ctx):
         pixels_agree(srv, c, [w])
 
 
+def start_fvwm(srv, ctx, desks="2x1"):
+    """fvwm on the server with a desktop of pages (DesktopSize DESKS), and a
+    function that has it carry out a command (FvwmCommand).  Skip if fvwm is
+    not here or does not run."""
+    need("fvwm", "FvwmCommand")
+    cfg = os.path.join(ctx.dir, "fvwm.cfg")
+    fifo = os.path.join(ctx.dir, "fvwm-cmd")
+    with open(cfg, "w") as f:
+        f.write("DesktopSize %s\nEdgeScroll 0 0\nEdgeResistance -1\n"
+                "Style * NoPPosition, UsePPosition\n"
+                "AddToFunc StartFunction I Module FvwmCommandS %s\n" % (desks, fifo))
+    env = srv.env()
+    log = open(os.path.join(ctx.dir, "fvwm.log"), "wb")
+    p = subprocess.Popen(["fvwm", "-f", cfg], env=env, stdin=subprocess.DEVNULL,
+                         stdout=log, stderr=subprocess.STDOUT, cwd=srv.dir, start_new_session=True)
+    srv.apps.append(p)
+
+    def fvwm(command):
+        r = subprocess.run(["FvwmCommand", "-f", fifo, command], env=env, capture_output=True, text=True, timeout=10)
+        return r.returncode == 0
+    if not wait_for(lambda: p.poll() is None and fvwm("Nop"), 10):
+        raise Skip("fvwm does not run on this server (%s)" % (
+            "exited %s" % p.returncode if p.poll() is not None else "FvwmCommand has no answer"))
+    return fvwm
+
+
+def test_wm_pages(start, ctx):
+    """a window that goes to another page or desk of the window manager comes back where the
+    client had it"""
+    need("xterm")
+    srv = start()
+    fvwm = start_fvwm(srv, ctx)
+    srv.run("xterm", "-geometry", "80x24+100+100", "-T", "paged", "-e", "sleep", "60")
+    c = srv.client(automap=False)
+    c.attach()
+    win = wait_window(c, "paged")
+    expect(win, "no window: %r" % list(c.windows.values()))
+    session = (win.x, win.y)
+    expect(not win.metadata.get("set-initial-position"), "a new window placed: %r" % win.metadata)
+    # shown here somewhere else, then moved here
+    c.map_window(win, 1500, 700)
+    c.configure(win, 1620, 760, win.w, win.h)
+    c.settle()
+    for away, back in (("GotoPage 1 0", "GotoPage 0 0"), ("GotoDesk 0 1", "GotoDesk 0 0")):
+        wid = win.wid
+        fvwm(away)
+        expect(c.pump(5, lambda c: last(c, "lost-window", lambda p: p[1] == wid)),
+               "%s: the window was not taken back" % away)
+        fvwm(back)
+        win = wait_window(c, "paged")
+        expect(win, "%s: the window did not come back" % back)
+        expect((win.x, win.y) == (1620, 760),
+               "%s: back at %d,%d, not where the client had it (1620,760; the session's %r)" %
+               (back, win.x, win.y, session))
+        expect(win.metadata.get("set-initial-position"),
+               "%s: not said to be placed: %r" % (back, win.metadata))
+        c.map_window(win, win.x, win.y)
+        c.settle()
+
+
 def test_stock_client(start, ctx):
     """the xpra program itself attaches and shows the windows"""
     need("xpra", "Xvfb", "xwininfo", "xclock")

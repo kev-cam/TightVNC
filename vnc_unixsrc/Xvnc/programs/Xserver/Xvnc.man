@@ -207,6 +207,10 @@ be large enough for the windows side by side: use a generous
 \fB\-geometry\fR.  Under a window manager the windows are left where
 they are; the one that is given the focus is raised, and what was covered
 is sent as the application repaints it.
+A window the window manager takes off the screen (to another page or desk,
+or minimised) is taken back from the client; when it comes back it is put
+where the client last had it, not where it is on the VNC screen, as if it
+had stayed.
 .PP
 The CLIPBOARD and PRIMARY selections are shared with the Xpra client both
 ways: what is copied on one side can be pasted on the other.  The contents
