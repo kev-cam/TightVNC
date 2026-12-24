@@ -2029,6 +2029,29 @@ def test_backlog(start, ctx):
     expect(srv.alive(), "the server died: " + srv.tail())
 
 
+def test_big_images(start, ctx):
+    """a big image put or got (MIT-SHM or not), as a browser draws a large window: the server lives"""
+    need("cc")
+    exe = os.path.join(ctx.dir, "bigimage")
+    r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "bigimage.c"), "-lXext", "-lX11"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Skip("tests/bigimage.c does not compile here (libxext-dev?): " + r.stderr[-200:])
+    srv = start()
+    # 1599 pixels a line: padded to 32 bits (the protocol's) it is not padded to 64 (this server's,
+    # on a 64-bit machine), so the server copies the image first; 2000 lines of it is more than the
+    # stack it once copied it to
+    for mode in ("core", "shm", "shmget"):
+        app = srv.run(exe, mode, "1599", "2000")
+        try:
+            rc = app.wait(30)
+        except subprocess.TimeoutExpired:
+            os.killpg(app.pid, signal.SIGKILL)
+            raise AssertionError("bigimage %s did not finish" % mode)
+        expect(srv.alive(), "the server died of a big %s image: %s" % (mode, srv.tail()))
+        expect(rc == 0, "bigimage %s: exit status %d" % (mode, rc))
+
+
 def test_bad_input(start, ctx):
     """nothing a client sends stops the server"""
     need("xclock")

@@ -1900,7 +1900,7 @@ ProcPutImage(client)
 	char 		* stuffptr, /* pointer into protocol data */
 			* tmpptr;   /* new location to copy to */
 
-        if(!(tmpImage = (char *) ALLOCATE_LOCAL(length*stuff->height)))
+        if(!(tmpImage = (char *) xalloc(length*stuff->height)))
             return (BadAlloc);
     
 	bzero(tmpImage,length*stuff->height);
@@ -1927,7 +1927,7 @@ ProcPutImage(client)
 
     /* handle 64-bit case where stuff is not 64-bit aligned */
     else if ((unsigned long)&stuff[1] & (sizeof(long)-1)) {
-        if(!(tmpImage = (char *) ALLOCATE_LOCAL(length*stuff->height)))
+        if(!(tmpImage = (char *) xalloc(length*stuff->height)))
             return (BadAlloc);
 	memmove(tmpImage,(char *)&stuff[1],length*stuff->height);
     }
@@ -1949,7 +1949,7 @@ ProcPutImage(client)
 #ifdef INTERNAL_VS_EXTERNAL_PADDING
     /* free up our temporary space if used */
     if (tmpImage != (char *)&stuff[1])
-        DEALLOCATE_LOCAL(tmpImage);
+        xfree(tmpImage);
 #endif /* INTERNAL_VS_EXTERNAL_PADDING */
 
      return (client->noClientException);
