@@ -60,6 +60,12 @@ typedef struct _CursorMetric *CursorMetricPtr;
 
 extern CursorPtr rootCursor;
 
+extern CARD32 NextCursorSerial(
+#if NeedFunctionPrototypes
+    void
+#endif
+);
+
 extern int FreeCursor(
 #if NeedFunctionPrototypes
     pointer /*pCurs*/,

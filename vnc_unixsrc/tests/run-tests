@@ -38,7 +38,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from xpraproto import XpraClient, RfbViewer, Closed, rfb_grab, compare, rencode, lz4_store, frame  # noqa: E402
+from xpraproto import XpraClient, RfbViewer, Closed, rfb_grab, rfb_cursor_shapes, compare, rencode, lz4_store, frame  # noqa: E402
 
 TOP = os.path.dirname(HERE)
 DEFAULT_XVNC = os.path.join(TOP, "Xvnc", "programs", "Xserver", "Xvnc")
@@ -2100,8 +2100,8 @@ def rfb_differs(a, b, x0, y0, w, h):
 
 
 def test_render(start, ctx):
-    """RENDER: fills, compositing, masks, trapezoids, glyphs, gradients, transforms, ARGB cursors; what
-    is drawn reaches the VNC and Xpra clients"""
+    """RENDER: fills, compositing, masks, trapezoids, glyphs, gradients, transforms, ARGB and animated
+    cursors; what is drawn, and each frame of the pointer, reaches the VNC and Xpra clients"""
     need("cc")
     exe = os.path.join(ctx.dir, "render")
     r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "render.c"),
@@ -2156,6 +2156,33 @@ def test_render(start, ctx):
                 break
         expect(not bad, "the VNC viewer was not sent all RENDER drew: it differs at %s" % bad)
         pixels_agree(srv, c, [win])
+        # an animated pointer: each frame reaches the Xpra client, and a VNC viewer that asks for shapes
+        p.stdin.write("anim\n")
+        p.stdin.flush()
+        line = p.stdout.readline()
+        expect(line.strip() == "anim", "render did not set the animated pointer: %r" % line)
+        c.pointer(win, 150, 100)
+        seen, last, changes, end = {}, None, 0, time.monotonic() + 1.5
+        while time.monotonic() < end:
+            c.pump(0.02)
+            cur = c.cursor
+            if isinstance(cur, list) and len(cur) >= 9:
+                shape = (cur[3], cur[4])
+                seen.setdefault(shape, bytes(cur[8][:4]))
+                if last is not None and shape != last:
+                    changes += 1
+                last = shape
+        expect((16, 16) in seen and (24, 24) in seen and changes >= 10,
+               "the Xpra client was not sent each frame: shapes %r, %d changes in 1.5 s" % (sorted(seen), changes))
+        red, blue = seen[(16, 16)], seen[(24, 24)]
+        expect(abs(red[2] - 255) <= 1 and red[0] == red[1] == 0 and abs(red[3] - 128) <= 1,
+               "the half-transparent red frame was sent as %r (blue, green, red, alpha)" % list(red))
+        expect(blue == b"\xff\x00\x00\xff", "the blue frame was sent as %r" % list(blue))
+        shapes = rfb_cursor_shapes(srv.rfb_port, 1.5)
+        sizes = [(w, h) for _, w, h in shapes]
+        vchanges = sum(1 for a, b in zip(sizes, sizes[1:]) if a != b)
+        expect((16, 16) in sizes and (24, 24) in sizes and vchanges >= 10,
+               "the VNC viewer was not sent each frame: %d shapes, %d changes in 1.5 s" % (len(sizes), vchanges))
     finally:
         p.stdin.close()
         rc = p.wait(30)

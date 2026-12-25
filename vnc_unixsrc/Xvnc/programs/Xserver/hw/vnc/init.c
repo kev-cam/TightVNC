@@ -677,6 +677,20 @@ rfbScreenInit(index, pScreen, argc, argv)
 	prfb->cursorIsDrawn = TRUE;
     }
 
+#ifdef RENDER
+    /*
+     * Animated cursors (RENDER's CreateAnimCursor): wrapped around the
+     * pointer's own layer, so that each frame shown goes through it to the
+     * viewers, as any other change of the pointer's shape does.
+     */
+    {
+	extern Bool AnimCurInit(ScreenPtr);
+
+	if (!AnimCurInit(pScreen))
+	    return FALSE;
+    }
+#endif
+
     pScreen->blackPixel = prfb->blackPixel;
     pScreen->whitePixel = prfb->whitePixel;
 

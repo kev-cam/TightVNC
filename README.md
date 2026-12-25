@@ -186,9 +186,10 @@ The server has RENDER (version 0.11), drawn by pixman: anti-aliased text
 transforms, trapezoids and the PDF blend modes, and cursors of ARGB images.
 What RENDER draws is sent to VNC viewers and Xpra clients like any other
 drawing. Beside the 24-bit screen there are pixmaps of depths 4, 8, 15, 16
-and 32 (no windows of them), which RENDER's clients want. An animated
-cursor shows its first frame; RENDER's drawing is not kept in the backing
-store.
+and 32 (no windows of them), which RENDER's clients want. Animated
+cursors (a busy pointer, say) run their frames on the screen, and each
+frame goes to VNC viewers and Xpra clients; Xpra clients get ARGB cursors
+in full colour. RENDER's drawing is not kept in the backing store.
 
 **Choosing applications.** A client can be shown some of the desktop's
 applications instead of all of them, which is what `xpra-view --app` and

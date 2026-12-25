@@ -56,6 +56,12 @@
 #define XPRA_ABI_SCREEN_REGIONS 0UL
 #endif
 
+#ifdef ARGB_CURSOR
+#define XPRA_ABI_ARGB(X) X("CursorBits.argb", XPRA_ABI_OFF(CursorBits, argb))
+#else
+#define XPRA_ABI_ARGB(X)
+#endif
+
 #define XPRA_ABI_SIZE(T)        ((unsigned long)sizeof(T))
 #define XPRA_ABI_OFF(T, m)      ((unsigned long)offsetof(T, m))
 
@@ -171,6 +177,7 @@ XPRA_ABI_BIT_PROBE(WindowRec, viewable)
     X("CursorBits.height", XPRA_ABI_OFF(CursorBits, height)) \
     X("CursorBits.xhot", XPRA_ABI_OFF(CursorBits, xhot)) \
     X("CursorBits.yhot", XPRA_ABI_OFF(CursorBits, yhot)) \
+    XPRA_ABI_ARGB(X) \
     X("ColormapRec.pVisual", XPRA_ABI_OFF(ColormapRec, pVisual)) \
     X("ColormapRec.red", XPRA_ABI_OFF(ColormapRec, red)) \
     X("VisualRec.ColormapEntries", XPRA_ABI_OFF(VisualRec, ColormapEntries)) \

@@ -1,4 +1,4 @@
-SRCS = render.c picture.c glyph.c filter.c mipict.c mirect.c mitrap.c mitri.c miglyph.c miindex.c renderedge.c
+SRCS = render.c animcur.c picture.c glyph.c filter.c mipict.c mirect.c mitrap.c mitri.c miglyph.c miindex.c renderedge.c
 OBJS = $(SRCS:.c=.o)
 INCS = -I. -I../include -I../mi -I../../../exports/include/X11 -I../../../include/extensions -I../../../include/fonts -I../../../exports/include $(PIXMAN_CFLAGS)
 DEFS +=

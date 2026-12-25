@@ -553,6 +553,63 @@ def rfb_grab(port, timeout=10.0):
         s.close()
 
 
+def rfb_cursor_shapes(port, seconds, timeout=10.0):
+    """The pointer shapes sent to a VNC viewer that asks for them (rich cursor) over this long:
+    a list of (time, width, height), the first the shape when it connected."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    shapes = []
+    try:
+        _recvn(s, 12)
+        s.sendall(b"RFB 003.008\n")
+        types = _recvn(s, _recvn(s, 1)[0])
+        if 1 not in types:
+            raise ValueError("the server wants authentication")
+        s.sendall(b"\x01")
+        if struct.unpack("!I", _recvn(s, 4))[0] != 0:
+            raise ValueError("security handshake failed")
+        s.sendall(b"\x01")
+        w, h = struct.unpack("!HH", _recvn(s, 4))
+        _recvn(s, 16)
+        _recvn(s, struct.unpack("!I", _recvn(s, 4))[0])
+        s.sendall(struct.pack("!BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+        s.sendall(struct.pack("!BxHii", 2, 2, 0, -239))     # raw, rich cursor
+        s.sendall(struct.pack("!BBHHHH", 3, 0, 0, 0, w, h))
+        start = time.monotonic()
+        while time.monotonic() - start < seconds:
+            s.settimeout(max(0.01, seconds - (time.monotonic() - start)))
+            try:
+                mtype = s.recv(1)
+            except socket.timeout:
+                break
+            if not mtype:
+                break
+            s.settimeout(timeout)
+            if mtype[0] == 0:
+                nrects = struct.unpack("!xH", _recvn(s, 3))[0]
+                for _ in range(nrects):
+                    x, y, rw, rh, enc = struct.unpack("!HHHHi", _recvn(s, 12))
+                    if enc == -239:
+                        _recvn(s, rw * rh * 4 + ((rw + 7) // 8) * rh)
+                        shapes.append((time.monotonic() - start, rw, rh))
+                    elif enc == 0:
+                        _recvn(s, rw * rh * 4)
+                    else:
+                        raise ValueError("encoding %d was not asked for" % enc)
+                s.sendall(struct.pack("!BBHHHH", 3, 1, 0, 0, w, h))
+            elif mtype[0] == 1:
+                first, n = struct.unpack("!xHH", _recvn(s, 5))
+                _recvn(s, n * 6)
+            elif mtype[0] == 2:
+                pass
+            elif mtype[0] == 3:
+                _recvn(s, struct.unpack("!xxxI", _recvn(s, 7))[0])
+            else:
+                raise ValueError("RFB message type %d" % mtype[0])
+        return shapes
+    finally:
+        s.close()
+
+
 class RfbViewer:
     """A viewer that stays connected and keeps asking for what has changed."""
 

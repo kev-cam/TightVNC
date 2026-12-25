@@ -135,6 +135,14 @@ FreeCursor(value, cid)
  */
 static CARD32 cursorSerial;
 
+/* the next cursor serial number (XFIXES), for a cursor not made here */
+CARD32
+NextCursorSerial()
+{
+    return ++cursorSerial;
+}
+
+
 CursorPtr
 AllocCursor(psrcbits, pmaskbits, cm,
 	    foreRed, foreGreen, foreBlue, backRed, backGreen, backBlue)

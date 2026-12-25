@@ -1855,10 +1855,7 @@ ProcRenderCreateAnimCursor (ClientPtr client)
 	deltas[i] = elt->delay;
 	elt++;
     }
-    /* animation is not done here: the cursor is its first frame */
-    pCursor = cursors[0];
-    pCursor->refcnt++;
-    ret = Success;
+    ret = AnimCursorCreate (cursors, deltas, ncursor, &pCursor);
     xfree (cursors);
     if (ret != Success)
 	return ret;

@@ -48,6 +48,9 @@
 #include "servermd.h"
 #include "inputstr.h"
 #include "windowstr.h"
+#ifdef RENDER
+#include "picturestr.h"	/* AnimCurFrame */
+#endif
 
 extern WindowPtr *WindowTable;
 
@@ -358,6 +361,9 @@ ProcXFixesGetCursorImage (ClientPtr client)
 
     REQUEST_SIZE_MATCH(xXFixesGetCursorImageReq);
     pCursor = CursorCurrent;
+#ifdef RENDER
+    pCursor = AnimCurFrame (pCursor);	/* an animated cursor: the frame shown */
+#endif
     if (!pCursor)
 	return BadCursor;
     GetSpritePosition (&x, &y);
@@ -508,11 +514,15 @@ ProcXFixesGetCursorImageAndName (ClientPtr client)
     pCursor = CursorCurrent;
     if (!pCursor)
 	return BadCursor;
+    /* an animated cursor: its own name, the image of the frame shown */
+    name = pCursor->name ? NameForAtom (pCursor->name) : "";
+#ifdef RENDER
+    pCursor = AnimCurFrame (pCursor);
+#endif
     GetSpritePosition (&x, &y);
     width = pCursor->bits->width;
     height = pCursor->bits->height;
     npixels = width * height;
-    name = pCursor->name ? NameForAtom (pCursor->name) : "";
     nbytes = strlen (name);
     nbytesRound = (nbytes + 3) & ~3;
     rep = xalloc (sizeof (xXFixesGetCursorImageAndNameReply) +

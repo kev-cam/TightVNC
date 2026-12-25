@@ -77,6 +77,11 @@
 #include "relaydigest.h"	/* XPRA_HEADER_DIGEST: written by the Makefile */
 #include "xpra_wire.h"
 
+#ifdef RENDER
+/* render/animcur.c: when an animated pointer shows its next frame */
+extern int AnimCurNextFrame(ScreenPtr pScreen);
+#endif
+
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
@@ -2178,6 +2183,10 @@ xpraSendCursor(XpraClient *c)
 	hash = xpraHash(hash, &pCursor->foreRed, 6 * sizeof(pCursor->foreRed));
 	hash = xpraHash(hash, bits->source, (size_t)rowBytes * h);
 	hash = xpraHash(hash, bits->mask, (size_t)rowBytes * h);
+#ifdef ARGB_CURSOR
+	if (bits->argb)
+	    hash = xpraHash(hash, bits->argb, (size_t)w * h * 4);
+#endif
 	if (hash == 1)
 	    hash = 2;
     }
@@ -2200,6 +2209,22 @@ xpraSendCursor(XpraClient *c)
 	    int byte = y * rowBytes + x / 8;
 	    int bit = lsb ? 1 << (x & 7) : 0x80 >> (x & 7);
 
+#ifdef ARGB_CURSOR
+	    /* a full-colour cursor (RENDER): premultiplied, sent straight */
+	    if (bits->argb) {
+		CARD32 v = bits->argb[y * w + x];
+		unsigned a = v >> 24, i;
+
+		for (i = 0; i < 3; i++) {
+		    unsigned c = (v >> (8 * i)) & 0xff;
+
+		    c = a ? (c * 255 + a / 2) / a : 0;
+		    out[i] = (unsigned char)(c > 255 ? 255 : c);
+		}
+		out[3] = (unsigned char)a;
+		continue;
+	    }
+#endif
 	    if (!(bits->mask[byte] & bit)) {
 		out[0] = out[1] = out[2] = out[3] = 0;
 	    } else if (bits->source[byte] & bit) {
@@ -2264,7 +2289,17 @@ xpraModTimer(uint32_t now)
     if (!xpraUI)
 	return 0;
     xpraTimerSet = TRUE;
-    return more ? XPRA_DEFER_MS : XPRA_IDLE_MS;
+    {
+	int ms = more ? XPRA_DEFER_MS : XPRA_IDLE_MS;
+#ifdef RENDER
+	/* an animated pointer: back just after its next frame is shown */
+	int frame = AnimCurNextFrame(screenInfo.screens[0]);
+
+	if (frame >= 0 && frame + 2 < ms)
+	    ms = frame + 2;
+#endif
+	return ms;
+    }
 }
 
 static void

@@ -652,6 +652,12 @@ AnimCurInit (ScreenPtr pScreen);
 int
 AnimCursorCreate (CursorPtr *cursors, CARD32 *deltas, int ncursor, CursorPtr *ppCursor);
 
+CursorPtr
+AnimCurFrame (CursorPtr pCursor);
+
+int
+AnimCurNextFrame (ScreenPtr pScreen);
+
 void
 AddTraps (PicturePtr	pPicture,
 	  INT16		xOff,

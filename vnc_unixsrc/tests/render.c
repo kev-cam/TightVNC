@@ -5,7 +5,9 @@
  *
  * With --hold, the window is left up once all is drawn: "drawn" is printed,
  * and the program waits for its input to end (the test then checks that
- * what the VNC and Xpra clients were sent is what is on the screen).
+ * what the VNC and Xpra clients were sent is what is on the screen).  Each
+ * "again" it reads draws more; "anim" gives the window an animated pointer
+ * of two frames, 60 ms each: 16x16 half-transparent red, 24x24 blue.
  *
  *   cc -o render render.c -lXrender -lXfixes -lX11
  */
@@ -348,10 +350,28 @@ draw_and_check(void)
 	anim = XRenderCreateAnimCursor(dpy, 2, elts);
 	XDefineCursor(dpy, win, anim);
 	XSync(dpy, False);
-	ci = XFixesGetCursorImage(dpy);
-	check(ci && ci->width == 16, "an animated cursor (shown as its first frame)");
-	if (ci)
-	    XFree(ci);
+	/* each frame in turn, as XFIXES has the image of the pointer: over a second */
+	{
+	    int i, f, last = -1, seen[2] = { 0, 0 }, changes = 0;
+
+	    for (i = 0; i < 50; i++) {
+		ci = XFixesGetCursorImage(dpy);
+		if (ci) {
+		    f = !(ci->width == 16 && ci->height == 16 &&
+			  near(ci->pixels[0] & 0xffffffffUL, 0x80800000UL, 1));
+		    seen[f] = 1;
+		    if (last >= 0 && f != last)
+			changes++;
+		    last = f;
+		    XFree(ci);
+		}
+		usleep(20000);
+	    }
+	    if (!seen[0] || !seen[1] || changes < 4)
+		printf("  frames seen %d %d, %d changes in a second\n", seen[0], seen[1], changes);
+	    check(seen[0] && seen[1] && changes >= 4,
+		  "an animated cursor: its frames in turn, every 100 ms");
+	}
 	XWarpPointer(dpy, None, DefaultRootWindow(dpy), 0, 0, 0, 0, 1300, 900);
 	XRenderFreePicture(dpy, p);
 	XFreePixmap(dpy, pm);
@@ -466,6 +486,27 @@ main(int argc, char **argv)
 	fflush(stdout);
 	/* each "again": more drawn, only by what RENDER composites itself */
 	while (fgets(line, sizeof line, stdin)) {
+	    if (!strncmp(line, "anim", 4)) {
+		XRenderColor halfred = colour(0x8000, 0x8000, 0, 0);
+		XRenderColor blue = colour(0xffff, 0, 0, 0xffff);
+		XAnimCursor elts[2];
+		Picture p0 = pixmap_picture(16, 16, 32, PictStandardARGB32, halfred, NULL);
+		Picture p1 = pixmap_picture(24, 24, 32, PictStandardARGB32, blue, NULL);
+
+		elts[0].cursor = XRenderCreateCursor(dpy, p0, 8, 8);
+		elts[0].delay = 60;
+		elts[1].cursor = XRenderCreateCursor(dpy, p1, 12, 12);
+		elts[1].delay = 60;
+		XDefineCursor(dpy, win, XRenderCreateAnimCursor(dpy, 2, elts));
+		XFreeCursor(dpy, elts[0].cursor);
+		XFreeCursor(dpy, elts[1].cursor);
+		XRenderFreePicture(dpy, p0);
+		XRenderFreePicture(dpy, p1);
+		XSync(dpy, False);
+		printf("anim\n");
+		fflush(stdout);
+		continue;
+	    }
 	    if (strncmp(line, "again", 5))
 		continue;
 	    draw_again();
