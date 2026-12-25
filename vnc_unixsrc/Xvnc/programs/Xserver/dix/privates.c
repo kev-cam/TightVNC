@@ -138,6 +138,10 @@ AllocateScreenPrivateIndex()
 	    screenPrivateCount--;
 	    return -1;
 	}
+	/* (a new index's slot starts empty: an extension that looks for its
+	   private to see whether it has set up a screen must not find the one
+	   it freed before a server reset there) */
+	nprivs[index2].ptr = NULL;
 	pScreen->devPrivates = nprivs;
     }
     return index2;

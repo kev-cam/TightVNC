@@ -43,28 +43,71 @@
 extern void rfbDamageRegion(ScreenPtr pScreen, RegionPtr pRegion);
 extern void rfbSpriteRemoveCursorBox(ScreenPtr pScreen, BoxPtr pBox);
 
-/* the drawable's pixels as an image: a window's are the framebuffer's, in
-   screen coordinates (which the requests' coordinates are turned into),
-   a pixmap's its own */
-static pixman_image_t *
-vncBitsImage(PicturePtr pict)
+/*
+ * The pixmap a window is drawn in (COMPOSITE: the screen's, or one of its
+ * own), and where that pixmap's (0,0) is on the screen; NULL when there is
+ * only the framebuffer.
+ */
+static PixmapPtr
+vncWindowPixmap(WindowPtr pWin, int *ox, int *oy)
 {
-    DrawablePtr pDraw = pict->pDrawable;
+    PixmapPtr p = NULL;
 
-    if (pDraw->type == DRAWABLE_WINDOW)
-	return pixman_image_create_bits((pixman_format_code_t) pict->format,
-					rfbScreen.width, rfbScreen.height,
-					(uint32_t *) rfbScreen.pfbMemory,
-					rfbScreen.paddedWidthInBytes);
-    return pixman_image_create_bits((pixman_format_code_t) pict->format,
-				    pDraw->width, pDraw->height,
-				    (uint32_t *) ((PixmapPtr) pDraw)->devPrivate.ptr,
-				    ((PixmapPtr) pDraw)->devKind);
+    *ox = *oy = 0;
+#ifdef COMPOSITE
+    if (pWin->drawable.pScreen->GetWindowPixmap) {
+	p = (*pWin->drawable.pScreen->GetWindowPixmap)(pWin);
+	*ox = p->screen_x;
+	*oy = p->screen_y;
+    }
+#endif
+    return p;
 }
 
-/* an X region as the image's clip */
+/* a window drawn on the screen itself: what it draws the viewers are sent */
+static Bool
+vncOnScreen(DrawablePtr pDraw)
+{
+#ifdef COMPOSITE
+    ScreenPtr pScreen = pDraw->pScreen;
+
+    if (pDraw->type == DRAWABLE_WINDOW && pScreen->GetWindowPixmap &&
+	(*pScreen->GetWindowPixmap)((WindowPtr) pDraw) != (*pScreen->GetScreenPixmap)(pScreen))
+	return FALSE;
+#endif
+    return pDraw->type == DRAWABLE_WINDOW;
+}
+
+/*
+ * The drawable's pixels as an image, and where the image's (0,0) is in the
+ * coordinates the requests' are turned into: a window's are screen
+ * coordinates, its pixels the framebuffer's or (COMPOSITE) those of the
+ * pixmap it is drawn in; a pixmap's are its own.
+ */
+static pixman_image_t *
+vncBitsImage(PicturePtr pict, int *ox, int *oy)
+{
+    DrawablePtr pDraw = pict->pDrawable;
+    PixmapPtr p;
+
+    *ox = *oy = 0;
+    if (pDraw->type == DRAWABLE_WINDOW) {
+	p = vncWindowPixmap((WindowPtr) pDraw, ox, oy);
+	if (!p)
+	    return pixman_image_create_bits((pixman_format_code_t) pict->format,
+					    rfbScreen.width, rfbScreen.height,
+					    (uint32_t *) rfbScreen.pfbMemory,
+					    rfbScreen.paddedWidthInBytes);
+    } else
+	p = (PixmapPtr) pDraw;
+    return pixman_image_create_bits((pixman_format_code_t) pict->format,
+				    p->drawable.width, p->drawable.height,
+				    (uint32_t *) p->devPrivate.ptr, p->devKind);
+}
+
+/* an X region, less (ox, oy), as the image's clip */
 static void
-vncSetClip(pixman_image_t *image, RegionPtr pRegion)
+vncSetClip(pixman_image_t *image, RegionPtr pRegion, int ox, int oy)
 {
     int n = REGION_NUM_RECTS(pRegion), i;
     BoxPtr pBox = REGION_RECTS(pRegion);
@@ -74,10 +117,10 @@ vncSetClip(pixman_image_t *image, RegionPtr pRegion)
     if (!boxes)
 	return;
     for (i = 0; i < n; i++) {
-	boxes[i].x1 = pBox[i].x1;
-	boxes[i].y1 = pBox[i].y1;
-	boxes[i].x2 = pBox[i].x2;
-	boxes[i].y2 = pBox[i].y2;
+	boxes[i].x1 = pBox[i].x1 - ox;
+	boxes[i].y1 = pBox[i].y1 - oy;
+	boxes[i].x2 = pBox[i].x2 - ox;
+	boxes[i].y2 = pBox[i].y2 - oy;
     }
     pixman_region32_init_rects(&clip, boxes, n);
     pixman_image_set_clip_region32(image, &clip);
@@ -86,12 +129,12 @@ vncSetClip(pixman_image_t *image, RegionPtr pRegion)
 	free(boxes);
 }
 
-static pixman_image_t *vncImageFromPict(PicturePtr pict, Bool has_clip);
+static pixman_image_t *vncImageFromPict(PicturePtr pict, Bool has_clip, int *ox, int *oy);
 
 static pixman_image_t *
-vncBitsPicture(PicturePtr pict, Bool has_clip)
+vncBitsPicture(PicturePtr pict, Bool has_clip, int *ox, int *oy)
 {
-    pixman_image_t *image = vncBitsImage(pict);
+    pixman_image_t *image = vncBitsImage(pict, ox, oy);
 
     if (!image)
 	return NULL;
@@ -100,7 +143,7 @@ vncBitsPicture(PicturePtr pict, Bool has_clip)
     if (has_clip) {
 	if (pict->clientClipType != CT_NONE)
 	    pixman_image_set_has_client_clip(image, TRUE);
-	vncSetClip(image, pict->pCompositeClip);
+	vncSetClip(image, pict->pCompositeClip, *ox, *oy);
     }
     if (pict->pFormat->index.devPrivate)
 	pixman_image_set_indexed(image, pict->pFormat->index.devPrivate);
@@ -181,8 +224,11 @@ vncSetProperties(pixman_image_t *image, PicturePtr pict)
     }
     pixman_image_set_repeat(image, repeat);
     if (pict->alphaMap) {
-	pixman_image_t *alpha_map = vncImageFromPict(pict->alphaMap, TRUE);
+	int aox, aoy;
+	pixman_image_t *alpha_map = vncImageFromPict(pict->alphaMap, TRUE, &aox, &aoy);
 
+	/* (an alpha map of a window drawn in a pixmap of its own is taken to
+	   be where the picture is) */
 	pixman_image_set_alpha_map(image, alpha_map, pict->alphaOrigin.x,
 				   pict->alphaOrigin.y);
 	if (alpha_map)
@@ -209,14 +255,15 @@ vncSetProperties(pixman_image_t *image, PicturePtr pict)
 }
 
 static pixman_image_t *
-vncImageFromPict(PicturePtr pict, Bool has_clip)
+vncImageFromPict(PicturePtr pict, Bool has_clip, int *ox, int *oy)
 {
     pixman_image_t *image = NULL;
 
+    *ox = *oy = 0;
     if (!pict)
 	return NULL;
     if (pict->pDrawable)
-	image = vncBitsPicture(pict, has_clip);
+	image = vncBitsPicture(pict, has_clip, ox, oy);
     else if (pict->pSourcePict) {
 	if (pict->pSourcePict->type == SourcePictTypeSolidFill)
 	    image = vncSolidFill(pict);
@@ -233,7 +280,7 @@ vncImageFromPict(PicturePtr pict, Bool has_clip)
 static void
 vncDrawing(DrawablePtr pDraw, RegionPtr pRegion)
 {
-    if (pDraw->type != DRAWABLE_WINDOW || !REGION_NOTEMPTY(pDraw->pScreen, pRegion))
+    if (!vncOnScreen(pDraw) || !REGION_NOTEMPTY(pDraw->pScreen, pRegion))
 	return;
     rfbSpriteRemoveCursorBox(pDraw->pScreen, REGION_EXTENTS(pDraw->pScreen, pRegion));
     rfbDamageRegion(pDraw->pScreen, pRegion);
@@ -245,6 +292,7 @@ vncComposite(CARD8 op, PicturePtr pSrc, PicturePtr pMask, PicturePtr pDst,
 	     INT16 xDst, INT16 yDst, CARD16 width, CARD16 height)
 {
     pixman_image_t *src, *mask, *dest;
+    int sox, soy, mox, moy, dox, doy;
     RegionRec region;
 
     xDst += pDst->pDrawable->x;
@@ -265,14 +313,15 @@ vncComposite(CARD8 op, PicturePtr pSrc, PicturePtr pMask, PicturePtr pDst,
 	return;
     vncDrawing(pDst->pDrawable, &region);
 
-    src = vncImageFromPict(pSrc, TRUE);
-    mask = vncImageFromPict(pMask, TRUE);
-    dest = vncImageFromPict(pDst, FALSE);
+    src = vncImageFromPict(pSrc, TRUE, &sox, &soy);
+    mask = vncImageFromPict(pMask, TRUE, &mox, &moy);
+    dest = vncImageFromPict(pDst, FALSE, &dox, &doy);
     if (dest)
-	vncSetClip(dest, &region);
+	vncSetClip(dest, &region, dox, doy);
     if (src && dest && !(pMask && !mask))
-	pixman_image_composite(op, src, mask, dest, xSrc, ySrc, xMask, yMask,
-			       xDst, yDst, width, height);
+	pixman_image_composite(op, src, mask, dest, xSrc - sox, ySrc - soy,
+			       xMask - mox, yMask - moy, xDst - dox, yDst - doy,
+			       width, height);
     if (src)
 	pixman_image_unref(src);
     if (mask)
@@ -285,14 +334,15 @@ vncComposite(CARD8 op, PicturePtr pSrc, PicturePtr pMask, PicturePtr pDst,
 /* drawing straight into a picture (a mask, mostly): into a window only
    within its clip, which is told as changed */
 static pixman_image_t *
-vncDirectImage(PicturePtr pPicture)
+vncDirectImage(PicturePtr pPicture, int *ox, int *oy)
 {
     DrawablePtr pDraw = pPicture->pDrawable;
     pixman_image_t *image;
 
+    *ox = *oy = 0;
     if (!pDraw)
 	return NULL;
-    image = vncImageFromPict(pPicture, pDraw->type == DRAWABLE_WINDOW);
+    image = vncImageFromPict(pPicture, pDraw->type == DRAWABLE_WINDOW, ox, oy);
     if (image && pDraw->type == DRAWABLE_WINDOW)
 	vncDrawing(pDraw, pPicture->pCompositeClip);
     return image;
@@ -301,24 +351,27 @@ vncDirectImage(PicturePtr pPicture)
 static void
 vncAddTraps(PicturePtr pPicture, INT16 x_off, INT16 y_off, int ntrap, xTrap *traps)
 {
-    pixman_image_t *image = vncDirectImage(pPicture);
+    int ox, oy;
+    pixman_image_t *image = vncDirectImage(pPicture, &ox, &oy);
 
     if (!image)
 	return;
-    pixman_add_traps(image, x_off + pPicture->pDrawable->x, y_off + pPicture->pDrawable->y,
-		     ntrap, (pixman_trap_t *) traps);
+    pixman_add_traps(image, x_off + pPicture->pDrawable->x - ox,
+		     y_off + pPicture->pDrawable->y - oy, ntrap, (pixman_trap_t *) traps);
     pixman_image_unref(image);
 }
 
 static void
 vncRasterizeTrapezoid(PicturePtr pPicture, xTrapezoid *trap, int x_off, int y_off)
 {
-    pixman_image_t *image = vncDirectImage(pPicture);
+    int ox, oy;
+    pixman_image_t *image = vncDirectImage(pPicture, &ox, &oy);
 
     if (!image)
 	return;
     pixman_rasterize_trapezoid(image, (pixman_trapezoid_t *) trap,
-			       x_off + pPicture->pDrawable->x, y_off + pPicture->pDrawable->y);
+			       x_off + pPicture->pDrawable->x - ox,
+			       y_off + pPicture->pDrawable->y - oy);
     pixman_image_unref(image);
 }
 

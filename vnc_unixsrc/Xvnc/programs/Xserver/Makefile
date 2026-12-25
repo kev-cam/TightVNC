@@ -4,8 +4,8 @@ PIXMAN_LIBS := $(shell pkg-config --libs pixman-1 2>/dev/null)
 HAVE_PIXMAN := $(shell pkg-config --exists pixman-1 2>/dev/null && echo yes)
 ifeq ($(HAVE_PIXMAN),yes)
 DEFS += -DRENDER -DCOMPOSITE
-RENDER_DIR = render
-RENDER_LIB = render/librender.a $(PIXMAN_LIBS)
+RENDER_DIR = render composite
+RENDER_LIB = composite/libcomposite.a render/librender.a $(PIXMAN_LIBS)
 endif
 
 DEFS += -DXFIXES -DDAMAGE -DARGB_CURSOR  -DSHAPE  -DSTATIC_COLOR -DAVOID_GLYPHBLT -DPIXPRIV -DMITMISC -DXTEST -DXSYNC -DXCMISC -DMITSHM -DBIGREQS -DGLX_MODULE # -DGCCUSESGAS # <- Only required for assembler optimization which has been disabled in Makefile.cfb-common

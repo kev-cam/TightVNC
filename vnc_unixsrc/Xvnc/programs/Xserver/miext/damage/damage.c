@@ -532,7 +532,7 @@ damageDestroyClip(GCPtr pGC)
 #ifdef RENDER
 
 #define TRIM_PICTURE_BOX(box, pDst) { \
-    BoxPtr extents = &vncGCCompositeClip(pDst)->extents;\
+    BoxPtr extents = &pDst->pCompositeClip->extents;\
     if(box.x1 < extents->x1) box.x1 = extents->x1; \
     if(box.x2 > extents->x2) box.x2 = extents->x2; \
     if(box.y1 < extents->y1) box.y1 = extents->y1; \
@@ -540,7 +540,7 @@ damageDestroyClip(GCPtr pGC)
     }
     
 #define checkPictureDamage(p)	(getDrawableDamage(p->pDrawable) && \
-				 REGION_NOTEMPTY(pScreen, vncGCCompositeClip(p)))
+				 REGION_NOTEMPTY(pScreen, p->pCompositeClip))
 
 static void
 damageComposite (CARD8      op,

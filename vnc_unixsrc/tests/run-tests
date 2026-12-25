@@ -2082,6 +2082,111 @@ def test_damage(start, ctx):
     expect(srv.alive(), "the server died: " + srv.tail())
     expect(out.returncode == 0, "damage (status %d):\n%s%s" % (out.returncode, out.stdout, out.stderr))
 
+def test_composite(start, ctx):
+    """Composite: windows redirected by hand and automatically, NameWindowPixmap, the overlay window, ARGB
+    windows blended over what is under them; what the screen shows reaches the VNC viewer"""
+    need("cc")
+    exe = os.path.join(ctx.dir, "composite")
+    r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "composite.c"),
+                        "-lXcomposite", "-lXdamage", "-lXfixes", "-lXrender", "-lX11"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Skip("tests/composite.c does not compile here (libxcomposite-dev?): " + r.stderr[-200:])
+    srv = start()
+    if "Composite" not in srv.output("xdpyinfo"):
+        raise Skip("the server is built without Composite (no pixman when it was built)")
+    p = subprocess.Popen([exe, "--hold"], env=srv.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    try:
+        lines, shown = [], []
+        for line in p.stdout:
+            lines.append(line)
+            if line.startswith("shown "):
+                x, y, rgb = line.split()[1:4]
+                shown.append((int(x), int(y), int(rgb, 16)))
+            if line.strip() == "drawn":
+                break
+        out = "".join(lines)
+        expect(lines and lines[-1].strip() == "drawn", "composite ended early:\n" + out + srv.tail())
+        expect("FAIL" not in out, "composite:\n" + out)
+        bad = []
+        for _ in range(10):
+            w, h, fb = rfb_grab(srv.rfb_port)
+            bad = []
+            for x, y, rgb in shown:
+                i = (y * w + x) * 4
+                got = fb[i + 2] << 16 | fb[i + 1] << 8 | fb[i]
+                if any(abs(((got >> k) & 255) - ((rgb >> k) & 255)) > 2 for k in (0, 8, 16)):
+                    bad.append("%d,%d: %06x, not %06x" % (x, y, got, rgb))
+            if not bad:
+                break
+            time.sleep(0.3)
+        expect(not bad, "the VNC viewer was not sent what the screen shows: " + "; ".join(bad))
+    finally:
+        p.stdin.close()
+        rc = p.wait(30)
+    expect(srv.alive(), "the server died: " + srv.tail())
+    expect(rc == 0, "composite (status %d)" % rc)
+    # and again after a server reset (the extension and its visual set up anew)
+    n = sum("Xvnc version " in line for line in log_lines(srv))
+    os.kill(srv.proc.pid, signal.SIGHUP)
+    expect(wait_for(lambda: sum("Xvnc version " in line for line in log_lines(srv)) == n + 1, 10),
+           "no reset after SIGHUP: " + srv.tail())
+    r = subprocess.run([exe], env=srv.env(), capture_output=True, text=True, timeout=60)
+    expect(r.returncode == 0, "composite after a server reset (status %d):\n%s%s"
+           % (r.returncode, r.stdout, srv.tail()))
+
+def test_compositing_manager(start, ctx):
+    """a compositing manager (xcompmgr): ARGB windows blended over the others, and what the windows
+    draw, reach the VNC viewer"""
+    need("cc", "xcompmgr")
+    exe = os.path.join(ctx.dir, "argb")
+    r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "argb.c"), "-lX11"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Skip("tests/argb.c does not compile here: " + r.stderr[-200:])
+    srv = start()
+    if "Composite" not in srv.output("xdpyinfo"):
+        raise Skip("the server is built without Composite (no pixman when it was built)")
+    cm = srv.run("xcompmgr")
+    time.sleep(1.0)
+    expect(cm.poll() is None, "xcompmgr did not stay up: " + srv.tail())
+    p = subprocess.Popen([exe], env=srv.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+
+    def screen_has(points):
+        bad = []
+        for _ in range(15):
+            w, h, fb = rfb_grab(srv.rfb_port)
+            bad = []
+            for x, y, rgb in points:
+                i = (y * w + x) * 4
+                got = fb[i + 2] << 16 | fb[i + 1] << 8 | fb[i]
+                if any(abs(((got >> k) & 255) - ((rgb >> k) & 255)) > 3 for k in (0, 8, 16)):
+                    bad.append("%d,%d: %06x, not %06x" % (x, y, got, rgb))
+            if not bad:
+                break
+            time.sleep(0.3)
+        return bad
+
+    try:
+        line = p.stdout.readline()
+        expect(line.strip() == "drawn", "argb: %r%s" % (line, srv.tail()))
+        # half-transparent red over blue, opaque green, blue beside them
+        bad = screen_has([(480, 80, 0x80007f), (545, 115, 0x00ff00), (460, 60, 0x0000ff)])
+        expect(not bad, "the VNC viewer does not have the windows put together: " + "; ".join(bad))
+        p.stdin.write("yellow\n")
+        p.stdin.flush()
+        expect(p.stdout.readline().strip() == "drawn", "argb did not draw again")
+        bad = screen_has([(460, 160, 0xffff00), (480, 80, 0x80007f)])
+        expect(not bad, "what a window drew did not reach the VNC viewer through the compositing manager: "
+               + "; ".join(bad))
+    finally:
+        p.stdin.close()
+        p.wait(30)
+    expect(cm.poll() is None, "xcompmgr died: " + srv.tail())
+    expect(srv.alive(), "the server died: " + srv.tail())
+
 def test_depths(start, ctx):
     """pixmaps of depths 4, 8, 15, 16 and 32 beside the screen's 24, drawn on and read back"""
     need("cc")

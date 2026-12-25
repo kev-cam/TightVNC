@@ -4,6 +4,9 @@
  * cannot be reached or has no DAMAGE.
  *
  *   cc -o damage damage.c -lXdamage -lXfixes -lXrender -lX11
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-FileCopyrightText: 2026 D. Kevin Cameron
  */
 #include <stdio.h>
 #include <stdlib.h>

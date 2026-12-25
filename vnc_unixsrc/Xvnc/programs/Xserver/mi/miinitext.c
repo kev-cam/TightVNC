@@ -202,7 +202,7 @@ InitExtensions(argc, argv)
 #ifdef DAMAGE
     DamageExtensionInit();
 #endif
-#ifdef COMPOSITE_LATER
+#ifdef COMPOSITE
     CompositeExtensionInit();
 #endif
 #ifdef MITSHM

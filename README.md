@@ -186,10 +186,20 @@ The server has RENDER (version 0.11), drawn by pixman: anti-aliased text
 transforms, trapezoids and the PDF blend modes, and cursors of ARGB images.
 What RENDER draws is sent to VNC viewers and Xpra clients like any other
 drawing. Beside the 24-bit screen there are pixmaps of depths 4, 8, 15, 16
-and 32 (no windows of them), which RENDER's clients want. Animated
+and 32, which RENDER's clients want (and, with Composite, windows of depth
+32). Animated
 cursors (a busy pointer, say) run their frames on the screen, and each
 frame goes to VNC viewers and Xpra clients; Xpra clients get ARGB cursors
 in full colour. RENDER's drawing is not kept in the backing store.
+
+The server has DAMAGE (version 1.1) and, with RENDER, Composite (version
+0.4) on a 32-bit screen (the default 24-bit depth is one). A compositing
+manager (xcompmgr is tested) runs on it: windows are drawn in pixmaps
+of their own, and what the manager puts together on the screen (windows of
+the ARGB visual blended over what is under them, say) is sent to VNC
+viewers and Xpra clients. Windows redirected automatically are put
+on the screen by the server itself. Without pixman, or at depth 8 or 16,
+there is no Composite.
 
 **Choosing applications.** A client can be shown some of the desktop's
 applications instead of all of them, which is what `xpra-view --app` and
