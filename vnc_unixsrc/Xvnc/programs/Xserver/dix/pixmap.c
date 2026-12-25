@@ -146,5 +146,9 @@ AllocatePixmap(pScreen, pixDataSize)
 #else
     pPixmap = (PixmapPtr)xalloc(sizeof(PixmapRec) + pixDataSize);
 #endif
+#ifdef COMPOSITE
+    if (pPixmap)
+	pPixmap->screen_x = pPixmap->screen_y = 0;
+#endif
     return pPixmap;
 }

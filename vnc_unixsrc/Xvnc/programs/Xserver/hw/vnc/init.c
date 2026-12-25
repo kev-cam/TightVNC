@@ -493,6 +493,20 @@ extern void cfb16GetImage(), cfb16GetSpans();
 extern int cfbWindowPrivateIndex, cfbGCPrivateIndex;
 
 static Bool (*rfbScreenCreateGC)();
+
+/*
+ * The clip a validated GC draws with (DAMAGE's pGC->pCompositeClip of later
+ * servers): mfb keeps it for depth 1, cfb for the rest, in their privates.
+ */
+extern int mfbGCPrivateIndex;
+
+RegionPtr
+vncGCCompositeClip(GCPtr pGC)
+{
+    if (pGC->depth == 1)
+	return ((mfbPrivGC *) pGC->devPrivates[mfbGCPrivateIndex].ptr)->pCompositeClip;
+    return ((cfbPrivGC *) pGC->devPrivates[cfbGCPrivateIndex].ptr)->pCompositeClip;
+}
 static void (*rfbScreenGetImage)();
 static void (*rfbScreenGetSpans)();
 
@@ -630,6 +644,19 @@ rfbScreenInit(index, pScreen, argc, argv)
 
     if (prfb->bitsPerPixel == 32 && !rfbDepthsInit(pScreen))
 	return FALSE;
+
+    /* every window is drawn on the screen, until COMPOSITE says otherwise */
+    pScreen->GetWindowPixmap = NULL;
+    pScreen->SetWindowPixmap = NULL;
+    pScreen->GetScreenPixmap = NULL;
+#ifdef COMPOSITE
+    {
+	extern Bool vncWindowPixmapsInit(ScreenPtr);
+
+	if (prfb->bitsPerPixel == 32 && !vncWindowPixmapsInit(pScreen))
+	    return FALSE;
+    }
+#endif
 
 #ifdef RENDER
     {

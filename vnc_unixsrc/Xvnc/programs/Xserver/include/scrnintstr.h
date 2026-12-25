@@ -254,6 +254,25 @@ typedef    void (* ClearToBackgroundProcPtr)(
 #endif
 );
 
+typedef    PixmapPtr (* GetWindowPixmapProcPtr)(
+#if NeedNestedPrototypes
+	WindowPtr /*pWin*/
+#endif
+);
+
+typedef    void (* SetWindowPixmapProcPtr)(
+#if NeedNestedPrototypes
+	WindowPtr /*pWin*/,
+	PixmapPtr /*pPix*/
+#endif
+);
+
+typedef    PixmapPtr (* GetScreenPixmapProcPtr)(
+#if NeedNestedPrototypes
+	ScreenPtr /*pScreen*/
+#endif
+);
+
 typedef    void (* ClipNotifyProcPtr)(
 #if NeedNestedPrototypes
 	WindowPtr /*pWindow*/,
@@ -904,6 +923,11 @@ typedef struct _Screen {
 
     ChangeBorderWidthProcPtr	ChangeBorderWidth;
     MarkUnrealizedWindowProcPtr	MarkUnrealizedWindow;
+
+    /* the pixmap a window is drawn in (COMPOSITE); NULL: the screen's */
+    GetWindowPixmapProcPtr	GetWindowPixmap;
+    SetWindowPixmapProcPtr	SetWindowPixmap;
+    GetScreenPixmapProcPtr	GetScreenPixmap;
 
 } ScreenRec;
 

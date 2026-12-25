@@ -348,4 +348,30 @@ void ResizeChildrenWinSize(
 #endif
 );
 
+/* (COMPOSITE) the first child QueryTree and the like do not show */
+typedef WindowPtr (* RealChildHeadProc)(
+#if NeedNestedPrototypes
+    WindowPtr /*pWin*/
+#endif
+);
+
+extern void RegisterRealChildHeadProc(
+#if NeedFunctionPrototypes
+    RealChildHeadProc /*proc*/
+#endif
+);
+
+/* (COMPOSITE) no Map/UnmapNotify of this window while it is remapped */
+extern void DisableMapUnmapEvents(
+#if NeedFunctionPrototypes
+    WindowPtr /*pWin*/
+#endif
+);
+
+extern void EnableMapUnmapEvents(
+#if NeedFunctionPrototypes
+    WindowPtr /*pWin*/
+#endif
+);
+
 #endif /* WINDOW_H */

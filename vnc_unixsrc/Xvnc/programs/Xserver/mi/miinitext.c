@@ -164,6 +164,12 @@ extern void XFixesExtensionInit(INITARGS);
 #ifdef RENDER
 extern void RenderExtensionInit(INITARGS);
 #endif
+#ifdef DAMAGE
+extern void DamageExtensionInit(INITARGS);
+#endif
+#ifdef COMPOSITE
+extern void CompositeExtensionInit(INITARGS);
+#endif
 #ifdef GLXEXT
 #ifndef GLX_MODULE
 extern void GlxExtensionInit(INITARGS);
@@ -192,6 +198,12 @@ InitExtensions(argc, argv)
 #endif
 #ifdef RENDER
     RenderExtensionInit();
+#endif
+#ifdef DAMAGE
+    DamageExtensionInit();
+#endif
+#ifdef COMPOSITE_LATER
+    CompositeExtensionInit();
 #endif
 #ifdef MITSHM
     ShmExtensionInit();

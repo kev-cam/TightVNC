@@ -92,4 +92,9 @@ dixLookupGC(GCPtr *pGC, XID id, ClientPtr client, Mask access)
     return Success;
 }
 
+/* a region with nothing in it (later servers' REGION_NULL) */
+#ifndef REGION_NULL
+#define REGION_NULL(_pScreen, _pReg) REGION_INIT(_pScreen, _pReg, NullBox, 1)
+#endif
+
 #endif /* DIXCOMPAT_H */

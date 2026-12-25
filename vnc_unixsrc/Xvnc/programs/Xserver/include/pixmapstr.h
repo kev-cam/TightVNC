@@ -79,6 +79,10 @@ typedef struct _Pixmap {
 #ifdef PIXPRIV
     DevUnion		*devPrivates; /* real devPrivates like gcs & windows */
 #endif
+#ifdef COMPOSITE
+    short		screen_x;	/* where a window's pixmap is on the */
+    short		screen_y;	/* screen: its (0,0) is there */
+#endif
 } PixmapRec;
 
 #endif /* PIXMAPSTRUCT_H */

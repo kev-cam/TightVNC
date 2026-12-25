@@ -95,6 +95,15 @@ typedef struct _WindowOpt {
 #define BackgroundPixel	    2L
 #define BackgroundPixmap    3L
 
+/*
+ * redirectDraw (COMPOSITE): a window drawn in a pixmap of its own,
+ * RedirectDrawAutomatic when the server puts it on the screen,
+ * RedirectDrawManual when a client (a compositing manager) does.
+ */
+#define RedirectDrawNone	0
+#define RedirectDrawAutomatic	1
+#define RedirectDrawManual	2
+
 typedef struct _Window {
     DrawableRec		drawable;
     WindowPtr		parent;		/* ancestor chain */
@@ -130,6 +139,9 @@ typedef struct _Window {
     unsigned		viewable:1;	/* realized && InputOutput */
     unsigned		dontPropagate:3;/* index into DontPropagateMasks */
     unsigned		forcedBS:1;	/* system-supplied backingStore */
+#ifdef COMPOSITE
+    unsigned		redirectDraw:2;	/* rendering is redirected from here */
+#endif
 #ifdef NEED_DBE_BUF_BITS
 #define DBE_FRONT_BUFFER 1
 #define DBE_BACK_BUFFER  0

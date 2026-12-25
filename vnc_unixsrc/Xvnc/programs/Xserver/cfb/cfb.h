@@ -1426,7 +1426,19 @@ extern int cfbScreenPrivateIndex;
 #define cfbGetScreenPixmap(s)	((PixmapPtr) (s)->devPrivate)
 #endif
 
-#ifdef PIXMAP_PER_WINDOW
+#if defined(COMPOSITE) && PSZ == 32
+/*
+ * A window may be drawn in a pixmap of its own (hw/vnc/winpix.c): what is
+ * given here is that pixmap as seen from the screen, so that the window is
+ * drawn at its screen coordinates still.
+ */
+extern PixmapPtr vncWindowDrawPixmap(
+#if NeedFunctionPrototypes
+    WindowPtr /*pWin*/
+#endif
+);
+#define cfbGetWindowPixmap(d)	vncWindowDrawPixmap((WindowPtr) (d))
+#elif defined(PIXMAP_PER_WINDOW)
 #define cfbGetWindowPixmap(d)	((PixmapPtr) ((WindowPtr) d)->devPrivates[frameWindowPrivateIndex].ptr)
 #else
 #define cfbGetWindowPixmap(d) cfbGetScreenPixmap((d)->pScreen)

@@ -759,4 +759,10 @@ extern void miPolyFillArc(
 #endif
 );
 
+/* (COMPOSITE) the border clip of a redirected window, kept by composite */
+typedef void (*SetRedirectBorderClipProcPtr) (WindowPtr pWindow, RegionPtr pRegion);
+typedef RegionPtr (*GetRedirectBorderClipProcPtr) (WindowPtr pWindow);
+extern void miRegisterRedirectBorderClipProc (SetRedirectBorderClipProcPtr setBorderClip,
+					      GetRedirectBorderClipProcPtr getBorderClip);
+
 #endif /* MI_H */
