@@ -54,6 +54,13 @@ unsigned char ptrAcceleration = 50;
 #define NO_OF_KEYS		(MAX_KEY_CODE - MIN_KEY_CODE + 1)
 #define GLYPHS_PER_KEY		2
 
+#ifdef XKB
+#include "dixstruct.h"
+#include "mi.h"
+#include "kbdxkb.c"	/* keysyms on the keyboard XKB describes */
+#undef XConvertCase	/* (xkbsrv.h makes it the server's XkbConvertCase: this file has its own) */
+#endif
+
 static KeySym kbdMap[] = {
 
     /* Modifiers */
@@ -295,6 +302,11 @@ KbdAddEvent(down, keySym, cl)
     }
 #endif
 
+#ifdef XKB
+    if (vncXkbKeyEvent(down, keySym))
+	return;
+#endif
+
     if (down) {
 	ev.u.u.type = KeyPress;
     } else {
@@ -398,6 +410,11 @@ KbdAddEvent(down, keySym, cl)
 	       keySym, keyCode);
     }
 
+    /* a key let go that is not down (its press was dropped, say) is
+       nothing: XKB would make a press of it */
+    if (!down && !KEY_IS_PRESSED(keyCode))
+	return;
+
     time = GetTimeInMillis();
 
     if (down) {
@@ -500,6 +517,9 @@ KbdReleaseAllKeys()
     xEvent ev;
     unsigned long time = GetTimeInMillis();
 
+#ifdef XKB
+    vncXkbForget();
+#endif
     for (i = 0; i < DOWN_LENGTH; i++) {
 	if (kbdDevice->key->down[i] != 0) {
 	    for (j = 0; j < 8; j++) {

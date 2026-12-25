@@ -2187,6 +2187,107 @@ def test_compositing_manager(start, ctx):
     expect(cm.poll() is None, "xcompmgr died: " + srv.tail())
     expect(srv.alive(), "the server died: " + srv.tail())
 
+def test_xkb(start, ctx):
+    """XKB: the keymap from XKB's rules (evdev, us); what a VNC viewer types reaches applications as the
+    keysyms it sent, on the US layout and the German one (AltGr), with Caps Lock on, and keysyms no key
+    has; setxkbmap; again after a server reset"""
+    need("cc", "setxkbmap", "xkbcomp")
+    import queue, threading
+    from xpraproto import RfbKeys
+    exe = os.path.join(ctx.dir, "xkbkeys")
+    r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "xkbkeys.c"), "-lX11"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Skip("tests/xkbkeys.c does not compile here: " + r.stderr[-200:])
+    srv = start()
+    expect("XKEYBOARD" in srv.output("xdpyinfo"), "the server has no XKEYBOARD")
+
+    def modifier(ks):
+        return 0xffe1 <= ks <= 0xffee or 0xfe01 <= ks <= 0xfe13 or ks in (0xff7e, 0xff7f)
+
+    def query():
+        q = srv.output("setxkbmap", "-query")
+        return {l.split(":", 1)[0].strip(): l.split(":", 1)[1].strip() for l in q.splitlines() if ":" in l}
+
+    class App:
+        def __init__(self):
+            self.p = subprocess.Popen([exe], env=srv.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True)
+            self.q = queue.Queue()
+            threading.Thread(target=self.read, daemon=True).start()
+            line = self.q.get(timeout=10)
+            expect(line == "ready", "xkbkeys: %r%s" % (line, srv.tail()))
+
+        def read(self):
+            for line in self.p.stdout:
+                self.q.put(line.strip())
+
+        def keys(self, n, timeout=5.0):
+            got, end = [], time.monotonic() + timeout
+            while len(got) < n and time.monotonic() < end:
+                try:
+                    line = self.q.get(timeout=max(0.05, end - time.monotonic()))
+                except queue.Empty:
+                    break
+                if line.startswith("key "):
+                    ks = int(line.split()[1], 16)
+                    if not modifier(ks):
+                        got.append(ks)
+            return got
+
+        def close(self):
+            self.p.stdin.close()
+            self.p.wait(10)
+
+    def typed(app, vnc, syms, what):
+        for ks in syms:
+            vnc.tap(ks)
+        want = [ks for ks in syms if not modifier(ks)]
+        got = app.keys(len(want))
+        expect(got == want, "%s: the application got %s, not %s" %
+               (what, " ".join("%x" % k for k in got), " ".join("%x" % k for k in want)))
+
+    q = query()
+    expect(q.get("rules") == "evdev" and q.get("model") == "pc105" and q.get("layout") == "us",
+           "the keymap's rules: %r" % q)
+    app, vnc = App(), RfbKeys(srv.rfb_port)
+    try:
+        typed(app, vnc, [ord(c) for c in "Hello, World! 123 @#~"], "US layout")
+        # Caps Lock on: the keysyms still as sent
+        typed(app, vnc, [0xffe5, ord("a"), ord("B"), ord("c"), 0xffe5], "Caps Lock")
+        typed(app, vnc, [ord("x")], "Caps Lock off again")
+        # keysyms no key has: given keys of their own
+        typed(app, vnc, [0x7e1, 0x7c1, 0x20ac], "keysyms no key has (alpha, ALPHA, euro)")
+        r = subprocess.run(["xkbcomp", "-w", "0", srv.env()["DISPLAY"], "-o", os.path.join(ctx.dir, "keymap.xkb")],
+                           env=srv.env(), capture_output=True, text=True)
+        expect(r.returncode == 0, "xkbcomp cannot read the keymap with the keys given keysyms: " + r.stderr[-300:])
+        # the German layout: z and y change places, @ and the euro are AltGr's
+        out = srv.output("setxkbmap", "-layout", "de")
+        expect(query().get("layout") == "de", "setxkbmap -layout de: %r %s" % (query(), out))
+        time.sleep(0.3)
+        typed(app, vnc, [ord(c) for c in "zy@"] + [0x20ac, 0xdf, ord("|"), ord("Q")], "German layout")
+        typed(app, vnc, [ord(c) for c in "Hello, World!"], "German layout, plain text")
+    finally:
+        vnc.close()
+        app.close()
+
+    # a server reset: the keymap from the rules again
+    n = sum("Xvnc version " in line for line in log_lines(srv))
+    os.kill(srv.proc.pid, signal.SIGHUP)
+    expect(wait_for(lambda: sum("Xvnc version " in line for line in log_lines(srv)) == n + 1, 10),
+           "no reset after SIGHUP: " + srv.tail())
+    time.sleep(0.5)
+    q = query()
+    expect(q.get("rules") == "evdev" and q.get("layout") == "us", "the keymap's rules after a reset: %r" % q)
+    app, vnc = App(), RfbKeys(srv.rfb_port)
+    try:
+        typed(app, vnc, [ord(c) for c in "after @"] + [0x7e1], "after a server reset")
+    finally:
+        vnc.close()
+        app.close()
+    expect(srv.alive(), "the server died: " + srv.tail())
+
+
 def test_depths(start, ctx):
     """pixmaps of depths 4, 8, 15, 16 and 32 beside the screen's 24, drawn on and read back"""
     need("cc")

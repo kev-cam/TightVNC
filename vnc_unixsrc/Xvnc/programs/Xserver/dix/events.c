@@ -64,7 +64,7 @@ SOFTWARE.
 #include "dixstruct.h"
 
 #ifdef XKB
-#include "XKBsrv.h"
+#include "xkbsrv.h"
 #endif
 
 #ifdef XCSECURITY

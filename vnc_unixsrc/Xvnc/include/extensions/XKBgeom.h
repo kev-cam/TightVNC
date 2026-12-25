@@ -1,4 +1,3 @@
-/* $XConsortium: XKBgeom.h /main/7 1996/03/06 21:40:11 kaleb $ */
 /************************************************************
 Copyright (c) 1993 by Silicon Graphics Computer Systems, Inc.
 
@@ -7,19 +6,19 @@ software and its documentation for any purpose and without
 fee is hereby granted, provided that the above copyright
 notice appear in all copies and that both that copyright
 notice and this permission notice appear in supporting
-documentation, and that the name of Silicon Graphics not be 
-used in advertising or publicity pertaining to distribution 
+documentation, and that the name of Silicon Graphics not be
+used in advertising or publicity pertaining to distribution
 of the software without specific prior written permission.
-Silicon Graphics makes no representation about the suitability 
+Silicon Graphics makes no representation about the suitability
 of this software for any purpose. It is provided "as is"
 without any express or implied warranty.
 
-SILICON GRAPHICS DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS 
-SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY 
+SILICON GRAPHICS DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
 AND FITNESS FOR A PARTICULAR PURPOSE. IN NO EVENT SHALL SILICON
-GRAPHICS BE LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL 
-DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, 
-DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE 
+GRAPHICS BE LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
+DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
 OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION  WITH
 THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
@@ -27,6 +26,8 @@ THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 #ifndef _XKBGEOM_H_
 #define	_XKBGEOM_H_
+
+#include <X11/extensions/XKBstr.h>
 
 #ifdef XKB_IN_SERVER
 #define XkbAddGeomKeyAlias 		SrvXkbAddGeomKeyAlias
@@ -63,8 +64,8 @@ THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #define	XkbFreeGeomOverlayKeys		SrvXkbFreeGeomOverlayKeys
 #define	XkbFreeGeomOverlayRows		SrvXkbFreeGeomOverlayRows
 #define	XkbFreeGeomOverlays		SrvXkbFreeGeomOverlays
-#define	XkbFreeGeomKeys			SrvXKbFreeGeomKeys
-#define	XkbFreeGeomRows			SrvXKbFreeGeomRows
+#define	XkbFreeGeomKeys			SrvXkbFreeGeomKeys
+#define	XkbFreeGeomRows			SrvXkbFreeGeomRows
 #define XkbFreeGeomSections		SrvXkbFreeGeomSections
 #define	XkbFreeGeomPoints		SrvXkbFreeGeomPoints
 #define	XkbFreeGeomOutlines		SrvXkbFreeGeomOutlines
@@ -94,6 +95,11 @@ typedef struct	_XkbBounds {
 #define	XkbBoundsWidth(b)	(((b)->x2)-((b)->x1))
 #define	XkbBoundsHeight(b)	(((b)->y2)-((b)->y1))
 
+/*
+ * In the following structs, this pattern is used for dynamically sized arrays:
+ * foo is an array for which sz_foo entries are allocated & num_foo are used
+ */
+
 typedef struct _XkbOutline {
 	unsigned short	num_points;
 	unsigned short	sz_points;
@@ -110,7 +116,7 @@ typedef struct _XkbShape {
 	XkbOutlinePtr	 primary;
 	XkbBoundsRec	 bounds;
 } XkbShapeRec, *XkbShapePtr;
-#define	XkbOutlineIndex(s,o)	((o)-&(s)->outlines[0])
+#define	XkbOutlineIndex(s,o)	((int)((o)-&(s)->outlines[0]))
 
 typedef struct _XkbShapeDoodad {
 	Atom		 name;
@@ -292,7 +298,7 @@ typedef struct _XkbGeometry {
 	XkbDoodadPtr	 doodads;
 	XkbKeyAliasPtr	 key_aliases;
 } XkbGeometryRec;
-#define	XkbGeomColorIndex(g,c)	((c)-&(g)->colors[0])
+#define	XkbGeomColorIndex(g,c)	((int)((c)-&(g)->colors[0]))
 
 #define	XkbGeomPropertiesMask	(1<<0)
 #define	XkbGeomColorsMask	(1<<1)
@@ -316,428 +322,339 @@ _XFUNCPROTOBEGIN
 
 extern	XkbPropertyPtr
 XkbAddGeomProperty(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     char *		/* name */,
     char *		/* value */
-#endif
 );
 
 extern	XkbKeyAliasPtr
 XkbAddGeomKeyAlias(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     char *		/* alias */,
     char *		/* real */
-#endif
 );
 
 extern	XkbColorPtr
 XkbAddGeomColor(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     char *		/* spec */,
     unsigned int	/* pixel */
-#endif
 );
 
 extern	XkbOutlinePtr
 XkbAddGeomOutline(
-#if NeedFunctionPrototypes
     XkbShapePtr		/* shape */,
     int			/* sz_points */
-#endif
 );
 
 extern XkbShapePtr
 XkbAddGeomShape(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     Atom		/* name */,
     int			/* sz_outlines */
-#endif
 );
 
 extern XkbKeyPtr
 XkbAddGeomKey(
-#if NeedFunctionPrototypes
     XkbRowPtr		/* row */
-#endif
 );
 
 extern XkbRowPtr
 XkbAddGeomRow(
-#if NeedFunctionPrototypes
     XkbSectionPtr	/* section */,
     int			/* sz_keys */
-#endif
 );
 
 extern XkbSectionPtr
 XkbAddGeomSection(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     Atom		/* name */,
     int			/* sz_rows */,
     int			/* sz_doodads */,
     int			/* sz_overlays */
-#endif
 );
 
 extern XkbOverlayPtr
 XkbAddGeomOverlay(
-#if NeedFunctionPrototypes
     XkbSectionPtr	/* section */,
     Atom		/* name */,
     int			/* sz_rows */
-#endif
 );
 
 extern XkbOverlayRowPtr
 XkbAddGeomOverlayRow(
-#if NeedFunctionPrototypes
     XkbOverlayPtr	/* overlay */,
     int			/* row_under */,
     int			/* sz_keys */
-#endif
 );
 
 extern XkbOverlayKeyPtr
 XkbAddGeomOverlayKey(
-#if NeedFunctionPrototypes
     XkbOverlayPtr	/* overlay */,
     XkbOverlayRowPtr	/* row */,
     char *		/* over */,
     char *		/* under */
-#endif
 );
 
 extern XkbDoodadPtr
 XkbAddGeomDoodad(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     XkbSectionPtr	/* section */,
     Atom		/* name */
-#endif
 );
 
 
 extern void
 XkbFreeGeomKeyAliases(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomColors(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomDoodads(
-#if NeedFunctionPrototypes
     XkbDoodadPtr	/* doodads */,
     int			/* nDoodads */,
     Bool		/* freeAll */
-#endif
 );
 
 
 extern void
 XkbFreeGeomProperties(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomOverlayKeys(
-#if NeedFunctionPrototypes
     XkbOverlayRowPtr	/* row */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomOverlayRows(
-#if NeedFunctionPrototypes
     XkbOverlayPtr	/* overlay */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomOverlays(
-#if NeedFunctionPrototypes
     XkbSectionPtr	/* section */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomKeys(
-#if NeedFunctionPrototypes
     XkbRowPtr		/* row */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomRows(
-#if NeedFunctionPrototypes
     XkbSectionPtr	/* section */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomSections(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 
 extern void
 XkbFreeGeomPoints(
-#if NeedFunctionPrototypes
     XkbOutlinePtr	/* outline */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomOutlines(
-#if NeedFunctionPrototypes
     XkbShapePtr		/* shape */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeomShapes(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* first */,
     int			/* count */,
     Bool		/* freeAll */
-#endif
 );
 
 extern void
 XkbFreeGeometry(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     unsigned int	/* which */,
     Bool		/* freeMap */
-#endif
 );
 
 extern Status
 XkbAllocGeomProps(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* nProps */
-#endif
 );
 
 extern Status
 XkbAllocGeomKeyAliases(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* nAliases */
-#endif
 );
 
 extern Status
 XkbAllocGeomColors(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* nColors */
-#endif
 );
 
 extern Status
 XkbAllocGeomShapes(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* nShapes */
-#endif
 );
 
 extern Status
 XkbAllocGeomSections(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* nSections */
-#endif
 );
 
 extern Status
 XkbAllocGeomOverlays(
-#if NeedFunctionPrototypes
     XkbSectionPtr	/* section */,
     int			/* num_needed */
-#endif
 );
 
 extern Status
 XkbAllocGeomOverlayRows(
-#if NeedFunctionPrototypes
     XkbOverlayPtr	/* overlay */,
     int			/* num_needed */
-#endif
 );
 
 extern Status
 XkbAllocGeomOverlayKeys(
-#if NeedFunctionPrototypes
     XkbOverlayRowPtr	/* row */,
     int			/* num_needed */
-#endif
 );
 
 extern Status
 XkbAllocGeomDoodads(
-#if NeedFunctionPrototypes
     XkbGeometryPtr	/* geom */,
     int			/* nDoodads */
-#endif
 );
 
 extern Status
 XkbAllocGeomSectionDoodads(
-#if NeedFunctionPrototypes
     XkbSectionPtr	/* section */,
     int			/* nDoodads */
-#endif
 );
 
 extern Status
 XkbAllocGeomOutlines(
-#if NeedFunctionPrototypes
     XkbShapePtr		/* shape */,
     int			/* nOL */
-#endif
 );
 
 extern Status
 XkbAllocGeomRows(
-#if NeedFunctionPrototypes
     XkbSectionPtr	/* section */,
     int			/* nRows */
-#endif
 );
 
 extern Status
 XkbAllocGeomPoints(
-#if NeedFunctionPrototypes
     XkbOutlinePtr	/* ol */,
     int			/* nPts */
-#endif
 );
 
 extern Status
 XkbAllocGeomKeys(
-#if NeedFunctionPrototypes
     XkbRowPtr		/* row */,
     int			/* nKeys */
-#endif
 );
 
 extern	Status
 XkbAllocGeometry(
-#if NeedFunctionPrototypes
 	XkbDescPtr		/* xkb */,
 	XkbGeometrySizesPtr	/* sizes */
-#endif
+);
+
+extern	Status
+XkbSetGeometry(
+	Display *		/* dpy */,
+	unsigned		/* deviceSpec */,
+	XkbGeometryPtr		/* geom */
 );
 
 extern	Bool
 XkbComputeShapeTop(
-#if NeedFunctionPrototypes
 	XkbShapePtr		/* shape */,
 	XkbBoundsPtr		/* bounds */
-#endif
 );
 
 extern	Bool
 XkbComputeShapeBounds(
-#if NeedFunctionPrototypes
 	XkbShapePtr		/* shape */
-#endif
 );
 
 extern	Bool
 XkbComputeRowBounds(
-#if NeedFunctionPrototypes
 	XkbGeometryPtr		/* geom */,
 	XkbSectionPtr		/* section */,
 	XkbRowPtr		/* row */
-#endif
 );
 
 extern	Bool
 XkbComputeSectionBounds(
-#if NeedFunctionPrototypes
 	XkbGeometryPtr		/* geom */,
 	XkbSectionPtr		/* section */
-#endif
 );
 
 extern	char *
 XkbFindOverlayForKey(
-#if NeedFunctionPrototypes
 	XkbGeometryPtr		/* geom */,
 	XkbSectionPtr		/* wanted */,
 	char *			/* under */
-#endif
 );
 
 extern	Status
 XkbGetGeometry(
-#if NeedFunctionPrototypes
     Display *			/* dpy */,
     XkbDescPtr			/* xkb */
-#endif
 );
 
 extern	Status
 XkbGetNamedGeometry(
-#if NeedFunctionPrototypes
     Display *			/* dpy */,
     XkbDescPtr			/* xkb */,
     Atom			/* name */
-#endif
 );
 
 _XFUNCPROTOEND

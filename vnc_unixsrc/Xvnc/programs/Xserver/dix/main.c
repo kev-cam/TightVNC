@@ -339,6 +339,9 @@ main(argc, argv)
 	ResetClientPrivates();
 	ResetScreenPrivates();
 	ResetWindowPrivates();
+#ifdef XKB
+	ResetDevicePrivateIndex();
+#endif
 	ResetGCPrivates();
 #ifdef PIXPRIV
 	ResetPixmapPrivates();

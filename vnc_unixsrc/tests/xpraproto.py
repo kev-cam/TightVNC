@@ -553,6 +553,36 @@ def rfb_grab(port, timeout=10.0):
         s.close()
 
 
+class RfbKeys:
+    """A VNC viewer that types: KeyEvent messages of keysyms."""
+
+    def __init__(self, port, timeout=10.0):
+        self.s = s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        version = _recvn(s, 12)
+        if not version.startswith(b"RFB "):
+            raise ValueError("not an RFB server: %r" % version)
+        s.sendall(b"RFB 003.008\n")
+        types = _recvn(s, _recvn(s, 1)[0])
+        if 1 not in types:
+            raise ValueError("the server wants authentication (types %r)" % list(types))
+        s.sendall(b"\x01")
+        if struct.unpack("!I", _recvn(s, 4))[0] != 0:
+            raise ValueError("security handshake failed")
+        s.sendall(b"\x01")              # shared
+        _recvn(s, 20)
+        _recvn(s, struct.unpack("!I", _recvn(s, 4))[0])
+
+    def key(self, keysym, down):
+        self.s.sendall(struct.pack("!BBxxI", 4, 1 if down else 0, keysym))
+
+    def tap(self, keysym):
+        self.key(keysym, True)
+        self.key(keysym, False)
+
+    def close(self):
+        self.s.close()
+
+
 def rfb_cursor_shapes(port, seconds, timeout=10.0):
     """The pointer shapes sent to a VNC viewer that asks for them (rich cursor) over this long:
     a list of (time, width, height), the first the shape when it connected."""

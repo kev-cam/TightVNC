@@ -44,7 +44,7 @@ in this Software without prior written authorization from the X Consortium.
 # include   "cursorstr.h"
 # include   "dixstruct.h"
 
-static int  miPointerScreenIndex;
+int  miPointerScreenIndex;	/* (XKB's mouse keys move it too) */
 static unsigned long miPointerGeneration = 0;
 
 #define GetScreenPrivate(s) ((miPointerScreenPtr) ((s)->devPrivates[miPointerScreenIndex].ptr))

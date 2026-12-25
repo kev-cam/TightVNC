@@ -118,6 +118,14 @@ static HWEventQueueType *mieqCheckForInput[2];
 static char primaryOrder[4] = "";
 static int redBits, greenBits, blueBits;
 
+#ifdef XKB
+#include "xkbsrv.h"
+extern Bool noXkbExtension;
+/* the keymap: XKB's rules, model, layout, variant and options */
+static char *rfbXkbRules = "evdev", *rfbXkbModel = "pc105", *rfbXkbLayout = "us";
+static char *rfbXkbVariant = NULL, *rfbXkbOptions = NULL;
+#endif
+
 
 static Bool rfbScreenInit(int index, ScreenPtr pScreen, int argc,
 			  char **argv);
@@ -186,6 +194,24 @@ ddxProcessArgument (argc, argv, i)
 #endif
 	return 2;
     }
+
+#ifdef XKB
+    {
+	static struct { char *opt; char **val; } xkbOpts[] = {
+	    { "-xkbrules", &rfbXkbRules }, { "-xkbmodel", &rfbXkbModel },
+	    { "-xkblayout", &rfbXkbLayout }, { "-xkbvariant", &rfbXkbVariant },
+	    { "-xkboptions", &rfbXkbOptions },
+	};
+	int o;
+
+	for (o = 0; o < sizeof xkbOpts / sizeof xkbOpts[0]; o++)
+	    if (strcmp(argv[i], xkbOpts[o].opt) == 0) {
+		if (i + 1 >= argc) UseMsg();
+		*xkbOpts[o].val = argv[i + 1];
+		return 2;
+	    }
+    }
+#endif
 
     if (strcmp (argv[i], "-depth") == 0)	/* -depth D */
     {
@@ -817,6 +843,20 @@ rfbKeybdProc(pDevice, onoff)
     {
     case DEVICE_INIT: 
 	KbdDeviceInit(pDevice, &keySyms, modMap);
+#ifdef XKB
+	/* the keymap XKB's rules give (xkbcomp compiles it); without
+	   xkbcomp or the XKB data, the one above */
+	if (!noXkbExtension) {
+	    XkbComponentNamesRec names;
+
+	    bzero(&names, sizeof names);
+	    XkbSetRulesDflts(rfbXkbRules, rfbXkbModel, rfbXkbLayout,
+			     rfbXkbVariant, rfbXkbOptions);
+	    XkbInitKeyboardDeviceStruct(pDevice, &names, &keySyms, modMap,
+					(void (*)(int, DeviceIntPtr, pointer, int))rfbSendBell,
+					(void (*)(DeviceIntPtr, KeybdCtrl *))NoopDDA);
+	} else
+#endif
 	InitKeyboardDeviceStruct(pDev, &keySyms, modMap,
 				 (BellProcPtr)rfbSendBell,
 				 (KbdCtrlProcPtr)NoopDDA);
@@ -1073,6 +1113,10 @@ ddxUseMsg()
 {
     ErrorF("-geometry WxH          set framebuffer width & height\n");
     ErrorF("-depth D               set framebuffer depth\n");
+#ifdef XKB
+    ErrorF("-xkblayout L           keyboard layout (default us); also -xkbvariant V,\n");
+    ErrorF("                       -xkboptions O, -xkbmodel M (pc105), -xkbrules R (evdev)\n");
+#endif
     ErrorF("-pixelformat format    set pixel format (BGRnnn or RGBnnn)\n");
     ErrorF("-udpinputport port     UDP port for keyboard/pointer data\n");
     ErrorF("-rfbport port          TCP port for RFB protocol\n");

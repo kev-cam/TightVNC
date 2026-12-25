@@ -133,3 +133,6 @@ FORCE:
 	@:
 
 .PHONY: all clean install FORCE
+
+# (kbdptr.c includes kbdxkb.c)
+kbdptr.o: kbdxkb.c

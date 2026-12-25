@@ -85,4 +85,41 @@ in this Software without prior written authorization from the X Consortium.
 #endif
 #endif /* _XFUNCPROTOBEGIN */
 
+
+/* markers newer X headers (xorgproto, the XKB ones) use */
+#ifndef _X_NONSTRING
+#if defined(__GNUC__) && __GNUC__ >= 8
+#define _X_NONSTRING __attribute__((nonstring))
+#else
+#define _X_NONSTRING
+#endif
+#endif
+#ifndef _X_EXPORT
+#define _X_EXPORT
+#endif
+#ifndef _X_HIDDEN
+#define _X_HIDDEN
+#endif
+#ifndef _X_INTERNAL
+#define _X_INTERNAL
+#endif
+#ifndef _X_INLINE
+#define _X_INLINE __inline__
+#endif
+#ifndef _X_UNUSED
+#define _X_UNUSED
+#endif
+#ifndef _X_DEPRECATED
+#define _X_DEPRECATED
+#endif
+#ifndef _X_SENTINEL
+#define _X_SENTINEL(x)
+#endif
+#ifndef _X_ATTRIBUTE_PRINTF
+#define _X_ATTRIBUTE_PRINTF(x,y)
+#endif
+#ifndef _X_NORETURN
+#define _X_NORETURN
+#endif
+
 #endif /* _XFUNCPROTO_H_ */

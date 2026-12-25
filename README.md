@@ -201,6 +201,18 @@ viewers and Xpra clients. Windows redirected automatically are put
 on the screen by the server itself. Without pixman, or at depth 8 or 16,
 there is no Composite.
 
+The server has XKEYBOARD (XKB). The keymap is the one XKB's rules give
+(evdev, pc105, us by default; `-xkblayout`, `-xkbvariant`, `-xkboptions`,
+`-xkbmodel` and `-xkbrules` choose another), compiled by xkbcomp from the
+XKB data (Debian's x11-xkb-utils and xkb-data); without them the server
+falls back to its own keymap. Clients can change it (`setxkbmap de`).
+VNC viewers and Xpra clients send keysyms: each is typed on the key of the
+current keymap that has it, with Shift, AltGr and the like pressed or let
+go around the key as its level needs, Caps Lock and Num Lock left as they
+are; a keysym no key has is given a key that has nothing. `-kb` turns XKB
+off. Compiled keymaps go in a directory of the server's own (mode 0700),
+removed when it exits.
+
 **Choosing applications.** A client can be shown some of the desktop's
 applications instead of all of them, which is what `xpra-view --app` and
 `--choose` do (`xpra attach` is shown everything, as before). An

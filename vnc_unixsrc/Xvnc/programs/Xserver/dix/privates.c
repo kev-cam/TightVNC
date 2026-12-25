@@ -32,6 +32,7 @@ from the X Consortium.
 
 #include "X.h"
 #include "scrnintstr.h"
+#include "inputstr.h"
 #include "misc.h"
 #include "os.h"
 #include "windowstr.h"
@@ -147,6 +148,44 @@ AllocateScreenPrivateIndex()
     return index2;
 }
 
+
+#ifdef XKB
+/*
+ *  device private machinery (xorg-server 1.4.2's, for XKB)
+ */
+
+static int devicePrivateIndex = 0;
+
+int
+AllocateDevicePrivateIndex()
+{
+    return devicePrivateIndex++;
+}
+
+Bool
+AllocateDevicePrivate(device, index)
+    DeviceIntPtr device;
+    int index;
+{
+    if (device->nPrivates < ++index) {
+	DevUnion *nprivs = (DevUnion *) xrealloc(device->devPrivates,
+						 index * sizeof(DevUnion));
+	if (!nprivs)
+	    return FALSE;
+	device->devPrivates = nprivs;
+	bzero(&nprivs[device->nPrivates], sizeof(DevUnion)
+	      * (index - device->nPrivates));
+	device->nPrivates = index;
+    }
+    return TRUE;
+}
+
+void
+ResetDevicePrivateIndex()
+{
+    devicePrivateIndex = 0;
+}
+#endif
 
 /*
  *  window private machinery

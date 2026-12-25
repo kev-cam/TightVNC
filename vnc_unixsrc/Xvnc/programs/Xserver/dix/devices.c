@@ -64,7 +64,7 @@ SOFTWARE.
 #include "site.h"
 #define	XKB_IN_SERVER
 #ifdef XKB
-#include "XKBsrv.h"
+#include "xkbsrv.h"
 #endif
 #ifdef XCSECURITY
 #define _SECURITY_SERVER
@@ -121,6 +121,12 @@ _AddInputDevice(deviceProc, autoStart)
     dev->xkb_interest= NULL;
 #endif
     inputInfo.off_devices = dev;
+#ifdef XKB
+    dev->devPrivates = NULL;
+    dev->nPrivates = 0;
+    dev->unwrapProc = NULL;
+    dev->coreEvents = TRUE;
+#endif
     return dev;
 }
 
@@ -274,6 +280,11 @@ CloseDevice(dev)
     while (dev->xkb_interest) {
 	XkbRemoveResourceClient((DevicePtr)dev,dev->xkb_interest->resource);
     }
+    if (dev->devPrivates) {
+	if (xkbDevicePrivateIndex >= 0 && xkbDevicePrivateIndex < dev->nPrivates)
+	    xfree(dev->devPrivates[xkbDevicePrivateIndex].ptr);
+	xfree(dev->devPrivates);
+    }
 #endif
     xfree(dev->sync.event);
     xfree(dev);
@@ -355,13 +366,12 @@ _RegisterPointerDevice(device)
 {
     inputInfo.pointer = device;
 #ifdef XKB
-    if (noXkbExtension) {
-	device->public.processInputProc = CoreProcessPointerEvent;
-	device->public.realInputProc = CoreProcessPointerEvent;
-    } else {
-	device->public.processInputProc = ProcessPointerEvent;
-	device->public.realInputProc = ProcessPointerEvent;
-    }
+    /* (as xorg-server 1.4: the core procedure, which XKB wraps) */
+    device->public.processInputProc = CoreProcessPointerEvent;
+    device->public.realInputProc = CoreProcessPointerEvent;
+    device->coreEvents = FALSE;
+    if (!noXkbExtension)
+	XkbSetExtension(device, ProcessPointerEvent);
 #else
     device->public.processInputProc = ProcessPointerEvent;
     device->public.realInputProc = ProcessPointerEvent;
@@ -382,13 +392,11 @@ _RegisterKeyboardDevice(device)
 {
     inputInfo.keyboard = device;
 #ifdef XKB
-    if (noXkbExtension) {
-	device->public.processInputProc = CoreProcessKeyboardEvent;
-	device->public.realInputProc = CoreProcessKeyboardEvent;
-    } else {
-	device->public.processInputProc = ProcessKeyboardEvent;
-	device->public.realInputProc = ProcessKeyboardEvent;
-    }
+    device->public.processInputProc = CoreProcessKeyboardEvent;
+    device->public.realInputProc = CoreProcessKeyboardEvent;
+    device->coreEvents = FALSE;
+    if (!noXkbExtension)
+	XkbSetExtension(device, ProcessKeyboardEvent);
 #else
     device->public.processInputProc = ProcessKeyboardEvent;
     device->public.realInputProc = ProcessKeyboardEvent;

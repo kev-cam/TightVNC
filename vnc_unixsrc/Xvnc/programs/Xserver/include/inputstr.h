@@ -291,6 +291,12 @@ typedef struct _DeviceIntRec {
 #ifdef XKB
     struct _XkbInterest *	xkb_interest;
 #endif
+#ifdef XKB
+    DevUnion		*devPrivates;	/* (1.4's device privates: XKB's) */
+    int			nPrivates;
+    DeviceUnwrapProc	unwrapProc;
+    Bool		coreEvents;	/* an extension device's events go to the core devices too */
+#endif
 } DeviceIntRec;
 
 typedef struct {

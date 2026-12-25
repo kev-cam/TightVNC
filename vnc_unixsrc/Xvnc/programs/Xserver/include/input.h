@@ -98,6 +98,24 @@ typedef void (*ProcessInputProc)(
 #endif
 );
 
+#ifdef XKB
+/* (xorg-server 1.4's: what XKB wraps a device's input procedure with) */
+typedef Bool (*DeviceHandleProc)(
+    DeviceIntPtr /*device*/,
+    void* /*data*/
+    );
+
+typedef void (*DeviceUnwrapProc)(
+    DeviceIntPtr /*device*/,
+    DeviceHandleProc /*proc*/,
+    void* /*data*/
+    );
+
+extern int AllocateDevicePrivateIndex(void);
+extern Bool AllocateDevicePrivate(DeviceIntPtr /*device*/, int /*index*/);
+extern void ResetDevicePrivateIndex(void);
+#endif
+
 typedef struct _DeviceRec {
     pointer	devicePrivate;
     ProcessInputProc processInputProc;	/* current */
