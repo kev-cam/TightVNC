@@ -1880,3 +1880,16 @@ PrintRegion(pScreen,reg)
 	       REGION_RECTS(reg)[i].y2-REGION_RECTS(reg)[i].y1);
     }
 }
+
+/*
+ * (RENDER) a part of the screen changes outside the GC ops (screen
+ * coordinates): told to the clients like the GC ops' changes
+ */
+void
+rfbDamageRegion(ScreenPtr pScreen, RegionPtr pRegion)
+{
+    rfbScreenInfoPtr prfb = &rfbScreen;
+
+    ADD_TO_MODIFIED_REGION(pScreen, pRegion);
+    SCHEDULE_FB_UPDATE(pScreen, prfb);
+}

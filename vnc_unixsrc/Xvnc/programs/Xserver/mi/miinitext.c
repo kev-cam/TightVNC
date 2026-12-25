@@ -161,6 +161,9 @@ extern void DPMSExtensionInit(INITARGS);
 #ifdef XFIXES
 extern void XFixesExtensionInit(INITARGS);
 #endif
+#ifdef RENDER
+extern void RenderExtensionInit(INITARGS);
+#endif
 #ifdef GLXEXT
 #ifndef GLX_MODULE
 extern void GlxExtensionInit(INITARGS);
@@ -186,6 +189,9 @@ InitExtensions(argc, argv)
 #endif
 #ifdef XFIXES
     XFixesExtensionInit();
+#endif
+#ifdef RENDER
+    RenderExtensionInit();
 #endif
 #ifdef MITSHM
     ShmExtensionInit();

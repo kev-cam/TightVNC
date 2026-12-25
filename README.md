@@ -28,16 +28,17 @@ peers and the tests an import has to pass.
 
 ## Building
 
-The X server needs a C compiler, zlib and libjpeg, nothing else:
+The X server needs a C compiler, zlib and libjpeg, and for RENDER pixman:
 
 ```
-sudo apt install libjpeg-dev zlib1g-dev
+sudo apt install libjpeg-dev zlib1g-dev libpixman-1-dev pkg-config
 cd vnc_unixsrc
 smak server            # or: make server
 ```
 
 gives the X server, `Xvnc/programs/Xserver/Xvnc`, and `vncpasswd`: what a
-machine that runs the server needs.
+machine that runs the server needs. Where `pkg-config` finds no pixman, the
+server is built without RENDER, and runs as before.
 
 `smak` with no target builds everything the machine has the headers for
 and says what it left out: `vncviewer` wants the X toolkit and `vncconnect`
@@ -179,6 +180,15 @@ The server has XFIXES (version 4): GTK applications hear that the
 clipboard has changed, wherever the copy was made, so their Paste menus
 and shortcuts follow it; screen sharing and the like can ask for the
 pointer's image, and regions and cursor names are there too.
+
+The server has RENDER (version 0.11), drawn by pixman: anti-aliased text
+(Xft, so GTK, Qt and the like), compositing with alpha, gradients,
+transforms, trapezoids and the PDF blend modes, and cursors of ARGB images.
+What RENDER draws is sent to VNC viewers and Xpra clients like any other
+drawing. Beside the 24-bit screen there are pixmaps of depths 4, 8, 15, 16
+and 32 (no windows of them), which RENDER's clients want. An animated
+cursor shows its first frame; RENDER's drawing is not kept in the backing
+store.
 
 **Choosing applications.** A client can be shown some of the desktop's
 applications instead of all of them, which is what `xpra-view --app` and

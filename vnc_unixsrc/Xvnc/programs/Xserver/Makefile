@@ -1,6 +1,16 @@
-DEFS += -DXFIXES -DARGB_CURSOR -DSHAPE  -DSTATIC_COLOR -DAVOID_GLYPHBLT -DPIXPRIV -DMITMISC -DXTEST -DXSYNC -DXCMISC -DMITSHM -DBIGREQS -DGLX_MODULE # -DGCCUSESGAS # <- Only required for assembler optimization which has been disabled in Makefile.cfb-common
-LIBS = dix/libdix.a os/libos.a ../../lib/Xau/libXau.a ../../lib/Xdmcp/libXdmcp.a ../../lib/font/libfont.a  hw/vnc/libvnc.a ../../../libvncauth/libvncauth.a cfb/libcfb.a cfb16/libcfb.a cfb24/libcfb.a cfb32/libcfb.a mfb/libmfb.a dix/libxpstubs.a mi/libmi.a Xext/libext.a xfixes/libxfixes.a  -lm -lz -ljpeg
-SUBDIRS = dix os mi Xext xfixes  mfb cfb cfb16 cfb24 cfb32 hw/vnc
+# RENDER is drawn by pixman: built in when pkg-config finds it
+export PIXMAN_CFLAGS := $(shell pkg-config --cflags pixman-1 2>/dev/null)
+PIXMAN_LIBS := $(shell pkg-config --libs pixman-1 2>/dev/null)
+HAVE_PIXMAN := $(shell pkg-config --exists pixman-1 2>/dev/null && echo yes)
+ifeq ($(HAVE_PIXMAN),yes)
+DEFS += -DRENDER
+RENDER_DIR = render
+RENDER_LIB = render/librender.a $(PIXMAN_LIBS)
+endif
+
+DEFS += -DXFIXES -DARGB_CURSOR  -DSHAPE  -DSTATIC_COLOR -DAVOID_GLYPHBLT -DPIXPRIV -DMITMISC -DXTEST -DXSYNC -DXCMISC -DMITSHM -DBIGREQS -DGLX_MODULE # -DGCCUSESGAS # <- Only required for assembler optimization which has been disabled in Makefile.cfb-common
+LIBS = dix/libdix.a os/libos.a ../../lib/Xau/libXau.a ../../lib/Xdmcp/libXdmcp.a ../../lib/font/libfont.a  hw/vnc/libvnc.a ../../../libvncauth/libvncauth.a cfb/libcfb.a cfb16/libcfb.a cfb24/libcfb.a cfb32/libcfb.a mfb/libmfb.a dix/libxpstubs.a mi/libmi.a Xext/libext.a xfixes/libxfixes.a $(RENDER_LIB)   -lm -lz -ljpeg
+SUBDIRS = dix os mi Xext xfixes $(RENDER_DIR)   mfb cfb cfb16 cfb24 cfb32 hw/vnc
 
 all: Xvnc
 

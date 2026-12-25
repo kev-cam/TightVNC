@@ -2087,3 +2087,23 @@ rfbSpriteGetCursorPos (pScreen, px, py)
     *py = pScreenPriv->y;
 }
 
+/*
+ * (RENDER) a part of the screen is drawn outside the GC ops: the pointer,
+ * if it is drawn there, is taken off first (it is put back before an update
+ * is sent, as after any drawing)
+ */
+void
+rfbSpriteRemoveCursorBox (pScreen, pBox)
+    ScreenPtr	pScreen;
+    BoxPtr	pBox;
+{
+    rfbSpriteScreenPtr	pScreenPriv;
+
+    if (!rfbScreen.cursorIsDrawn)
+	return;
+    pScreenPriv
+	= (rfbSpriteScreenPtr) pScreen->devPrivates[rfbSpriteScreenIndex].ptr;
+    if (pBox->x1 < pScreenPriv->saved.x2 && pScreenPriv->saved.x1 < pBox->x2 &&
+	pBox->y1 < pScreenPriv->saved.y2 && pScreenPriv->saved.y1 < pBox->y2)
+	rfbSpriteRemoveCursor (pScreen);
+}

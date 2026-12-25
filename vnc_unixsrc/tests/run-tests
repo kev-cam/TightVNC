@@ -2067,6 +2067,103 @@ def test_xfixes(start, ctx):
     expect(srv.alive(), "the server died: " + srv.tail())
     expect(out.returncode == 0, "xfixes (status %d):\n%s%s" % (out.returncode, out.stdout, out.stderr))
 
+def test_depths(start, ctx):
+    """pixmaps of depths 4, 8, 15, 16 and 32 beside the screen's 24, drawn on and read back"""
+    need("cc")
+    exe = os.path.join(ctx.dir, "depths")
+    r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "depths.c"), "-lX11"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Skip("tests/depths.c does not compile here: " + r.stderr[-200:])
+    srv = start()
+    out = subprocess.run([exe], env=srv.env(), capture_output=True, text=True, timeout=60)
+    expect(srv.alive(), "the server died: " + srv.tail())
+    expect(out.returncode == 0, "depths (status %d):\n%s%s" % (out.returncode, out.stdout, out.stderr))
+
+
+def rfb_differs(a, b, x0, y0, w, h):
+    """Where two framebuffers (as rfb_grab gives them) differ within a rectangle: at most 8 (x, y)."""
+    aw, _, ap = a
+    bw, _, bp = b
+    bad = []
+    for y in range(y0, y0 + h):
+        ra = ap[(y * aw + x0) * 4:(y * aw + x0 + w) * 4]
+        rb = bp[(y * bw + x0) * 4:(y * bw + x0 + w) * 4]
+        if ra == rb:
+            continue
+        for i in range(w):
+            if ra[i * 4:i * 4 + 3] != rb[i * 4:i * 4 + 3]:
+                bad.append((x0 + i, y))
+                if len(bad) >= 8:
+                    return bad
+    return bad
+
+
+def test_render(start, ctx):
+    """RENDER: fills, compositing, masks, trapezoids, glyphs, gradients, transforms, ARGB cursors; what
+    is drawn reaches the VNC and Xpra clients"""
+    need("cc")
+    exe = os.path.join(ctx.dir, "render")
+    r = subprocess.run(["cc", "-O2", "-o", exe, os.path.join(HERE, "render.c"),
+                        "-lXrender", "-lXfixes", "-lX11"], capture_output=True, text=True)
+    if r.returncode:
+        raise Skip("tests/render.c does not compile here (libxrender-dev?): " + r.stderr[-200:])
+    srv = start()
+    if "RENDER" not in srv.output("xdpyinfo"):
+        raise Skip("the server is built without RENDER (no pixman when it was built)")
+    viewer = RfbPump(srv.rfb_port, keep=True)
+    c = srv.client()
+    c.attach()
+    p = subprocess.Popen([exe, "--hold"], env=srv.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    try:
+        lines = []
+        for line in p.stdout:
+            lines.append(line)
+            if line.strip() == "drawn":
+                break
+        out = "".join(lines)
+        expect(lines and lines[-1].strip() == "drawn", "render ended early:\n" + out + srv.tail())
+        expect("FAIL" not in out, "render:\n" + out)
+        win = None
+        for _ in range(40):
+            c.settle(quiet=0.3)
+            win = c.find(title="render test")
+            if win:
+                break
+        expect(win, "the client has no render window: %r" % list(c.windows.values()))
+        geo = srv.geometry(win.metadata.get("xid", 0))
+        expect(geo, "no geometry for the render window")
+        # more drawn once the viewer has the first, by RENDER alone (the first fill is core drawing,
+        # and what is drawn soon after it is sent with it)
+        c.settle(quiet=0.5)
+        time.sleep(1.0)
+        p.stdin.write("again\n")
+        p.stdin.flush()
+        lines = []
+        for line in p.stdout:
+            lines.append(line)
+            if line.strip() == "drawn":
+                break
+        out = "".join(lines)
+        expect(lines and lines[-1].strip() == "drawn", "render did not draw again:\n" + out + srv.tail())
+        expect("FAIL" not in out, "render, drawing again:\n" + out)
+        bad = None
+        for _ in range(10):
+            time.sleep(0.5)
+            bad = rfb_differs(viewer.v.fb, rfb_grab(srv.rfb_port), geo[0], geo[1], geo[2], geo[3])
+            if not bad:
+                break
+        expect(not bad, "the VNC viewer was not sent all RENDER drew: it differs at %s" % bad)
+        pixels_agree(srv, c, [win])
+    finally:
+        p.stdin.close()
+        rc = p.wait(30)
+        viewer.close()
+    expect(srv.alive(), "the server died: " + srv.tail())
+    expect(rc == 0, "render (status %d)" % rc)
+
+
 def test_bad_input(start, ctx):
     """nothing a client sends stops the server"""
     need("xclock")

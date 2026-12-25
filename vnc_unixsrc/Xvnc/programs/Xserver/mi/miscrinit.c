@@ -70,17 +70,52 @@ miModifyPixmapHeader(pPixmap, width, height, depth, bitsPerPixel, devKind,
 {
     if (!pPixmap)
 	return FALSE;
-    pPixmap->drawable.depth = depth;
-    pPixmap->drawable.bitsPerPixel = bitsPerPixel;
-    pPixmap->drawable.id = 0;
-    pPixmap->drawable.serialNumber = NEXT_SERIAL_NUMBER;
-    pPixmap->drawable.x = 0;
-    pPixmap->drawable.y = 0;
-    pPixmap->drawable.width = width;
-    pPixmap->drawable.height = height;
-    pPixmap->devKind = devKind;
-    pPixmap->refcnt = 1;
-    pPixmap->devPrivate.ptr = pPixData;
+
+    /*
+     * As in later servers (RENDER's glyphs need it): with every field given,
+     * all are set; otherwise a field of 0 or less is kept, but a devKind of
+     * -1 is worked out from the width and depth, a bitsPerPixel of -1 from
+     * the depth, and pPixData is kept when NULL.
+     */
+    if ((width > 0) && (height > 0) && (depth > 0) && (bitsPerPixel > 0))
+    {
+	pPixmap->drawable.depth = depth;
+	pPixmap->drawable.bitsPerPixel = bitsPerPixel;
+	pPixmap->drawable.id = 0;
+	pPixmap->drawable.serialNumber = NEXT_SERIAL_NUMBER;
+	pPixmap->drawable.x = 0;
+	pPixmap->drawable.y = 0;
+	pPixmap->drawable.width = width;
+	pPixmap->drawable.height = height;
+	pPixmap->devKind = devKind == -1 ? PixmapBytePad(width, depth) : devKind;
+	pPixmap->refcnt = 1;
+	pPixmap->devPrivate.ptr = pPixData;
+    }
+    else
+    {
+	if (width > 0)
+	    pPixmap->drawable.width = width;
+	if (height > 0)
+	    pPixmap->drawable.height = height;
+	if (depth > 0)
+	    pPixmap->drawable.depth = depth;
+	if (bitsPerPixel > 0)
+	    pPixmap->drawable.bitsPerPixel = bitsPerPixel;
+	else if ((bitsPerPixel == -1) && (depth > 0))
+	    pPixmap->drawable.bitsPerPixel =
+		PixmapWidthPaddingInfo[depth].notPower2 ?
+		PixmapWidthPaddingInfo[depth].bytesPerPixel * 8 :
+		(1 << PixmapWidthPaddingInfo[depth].padBytesLog2) * 8 /
+		(PixmapWidthPaddingInfo[depth].padRoundUp + 1);
+	/* (after the width and depth: the devKind is worked out from them) */
+	if (devKind > 0)
+	    pPixmap->devKind = devKind;
+	else if ((devKind == -1) && (width > 0))
+	    pPixmap->devKind = PixmapBytePad(pPixmap->drawable.width,
+					     pPixmap->drawable.depth);
+	if (pPixData)
+	    pPixmap->devPrivate.ptr = pPixData;
+    }
     return TRUE;
 }
 

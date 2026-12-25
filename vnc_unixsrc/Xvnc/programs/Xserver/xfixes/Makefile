@@ -1,6 +1,6 @@
 SRCS = xfixes.c select.c cursor.c region.c saveset.c
 OBJS = $(SRCS:.c=.o)
-INCS = -I. -I../include -I../mi -I../render -I../../../exports/include/X11 -I../../../include/extensions -I../../../include/fonts -I../../../exports/include
+INCS = -I. -I../include -I../mi -I../render -I../../../exports/include/X11 -I../../../include/extensions -I../../../include/fonts -I../../../exports/include $(PIXMAN_CFLAGS)
 DEFS +=
 
 all: libxfixes.a

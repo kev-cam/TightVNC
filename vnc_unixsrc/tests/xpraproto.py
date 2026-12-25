@@ -556,7 +556,8 @@ def rfb_grab(port, timeout=10.0):
 class RfbViewer:
     """A viewer that stays connected and keeps asking for what has changed."""
 
-    def __init__(self, port, timeout=10.0, rcvbuf=None):
+    def __init__(self, port, timeout=10.0, rcvbuf=None, keep=False):
+        """keep: the pixels sent are kept, in self.fb (as rfb_grab gives the framebuffer)."""
         s = self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         if rcvbuf:
             # before connecting: the window the server is given is then this small
@@ -580,7 +581,14 @@ class RfbViewer:
         self.updates = 0
         self.rects = 0
         self.closed = False
+        self.pixels = bytearray(self.w * self.h * 4) if keep else None
+        self.rect_log = [] if keep else None          # (x, y, w, h) of each rectangle sent
         self.request(False)
+
+    @property
+    def fb(self):
+        """The framebuffer as the viewer has it: (width, height, pixels as blue, green, red, x)."""
+        return self.w, self.h, bytes(self.pixels)
 
     def request(self, incremental=True):
         self.sock.sendall(struct.pack("!BBHHHH", 3, 1 if incremental else 0, 0, 0, self.w, self.h))
@@ -608,7 +616,12 @@ class RfbViewer:
                     nrects = struct.unpack("!xH", _recvn(self.sock, 3))[0]
                     for _ in range(nrects):
                         x, y, rw, rh, enc = struct.unpack("!HHHHi", _recvn(self.sock, 12))
-                        _recvn(self.sock, rw * rh * 4)
+                        data = _recvn(self.sock, rw * rh * 4)
+                        if self.pixels is not None:
+                            self.rect_log.append((x, y, rw, rh))
+                            for row in range(rh):
+                                dst = ((y + row) * self.w + x) * 4
+                                self.pixels[dst:dst + rw * 4] = data[row * rw * 4:(row + 1) * rw * 4]
                         self.rects += 1
                     self.updates += 1
                     self.request(True)

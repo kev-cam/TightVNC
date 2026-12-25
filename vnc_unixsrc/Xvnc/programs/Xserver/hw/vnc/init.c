@@ -97,6 +97,12 @@ from the X Consortium.
 rfbScreenInfo rfbScreen;
 int rfbGCIndex;
 
+/* the depths of pixmaps beside a 32-bit framebuffer's, and their bits a
+   pixel (the 8-, 16- and 32-bit cfb draw on them) */
+static struct { int depth, bpp; } rfbExtraDepths[] = {
+    { 4, 8 }, { 8, 8 }, { 15, 16 }, { 16, 16 }, { 32, 32 }
+};
+
 static Bool initOutputCalled = FALSE;
 static Bool noCursor = FALSE;
 char *desktopName = "x11";
@@ -439,6 +445,23 @@ InitOutput(screenInfo, argc, argv)
     screenInfo->formats[1].bitsPerPixel = rfbBitsPerPixel(rfbScreen.depth);
     screenInfo->formats[1].scanlinePad = BITMAP_SCANLINE_PAD;
 
+    /* on a 32-bit framebuffer, pixmaps of the other depths too (no windows
+       of them): RENDER's masks, glyphs and pictures with alpha are of 8 and
+       32, and its clients (libXrender) want all of rfbExtraDepths */
+    if (rfbBitsPerPixel(rfbScreen.depth) == 32) {
+	int n = screenInfo->numPixmapFormats, i;
+
+	for (i = 0; i < sizeof rfbExtraDepths / sizeof rfbExtraDepths[0]; i++) {
+	    if (rfbExtraDepths[i].depth == rfbScreen.depth)
+		continue;
+	    screenInfo->formats[n].depth = rfbExtraDepths[i].depth;
+	    screenInfo->formats[n].bitsPerPixel = rfbExtraDepths[i].bpp;
+	    screenInfo->formats[n].scanlinePad = BITMAP_SCANLINE_PAD;
+	    n++;
+	}
+	screenInfo->numPixmapFormats = n;
+    }
+
     rfbGCIndex = AllocateGCPrivateIndex();
     if (rfbGCIndex < 0) {
 	FatalError("InitOutput: AllocateGCPrivateIndex failed\n");
@@ -456,6 +479,88 @@ InitOutput(screenInfo, argc, argv)
     }
 }
 
+
+/*
+ * Pixmaps of 8 and 16 bits a pixel beside a 32-bit framebuffer are drawn by
+ * the 8- and 16-bit cfb, the rest by the screen's own (cfb32, which hands
+ * depth 1 to mfb): the GC's depth, or the drawable's size, says which.
+ */
+
+extern Bool cfbCreateGC(), cfbAllocatePrivates();
+extern void cfbGetImage(), cfbGetSpans();
+extern Bool cfb16CreateGC(), cfb16AllocatePrivates();
+extern void cfb16GetImage(), cfb16GetSpans();
+extern int cfbWindowPrivateIndex, cfbGCPrivateIndex;
+
+static Bool (*rfbScreenCreateGC)();
+static void (*rfbScreenGetImage)();
+static void (*rfbScreenGetSpans)();
+
+static Bool
+rfbDepthCreateGC(GCPtr pGC)
+{
+    if (pGC->depth != 1) {
+	switch (BitsPerPixel(pGC->depth)) {
+	case 8:
+	    return cfbCreateGC(pGC);
+	case 16:
+	    return cfb16CreateGC(pGC);
+	}
+    }
+    return (*rfbScreenCreateGC)(pGC);
+}
+
+static void
+rfbDepthGetImage(DrawablePtr pDrawable, int sx, int sy, int w, int h,
+		 unsigned int format, unsigned long planeMask, char *pdstLine)
+{
+    switch (pDrawable->bitsPerPixel) {
+    case 8:
+	cfbGetImage(pDrawable, sx, sy, w, h, format, planeMask, pdstLine);
+	break;
+    case 16:
+	cfb16GetImage(pDrawable, sx, sy, w, h, format, planeMask, pdstLine);
+	break;
+    default:
+	(*rfbScreenGetImage)(pDrawable, sx, sy, w, h, format, planeMask,
+			     pdstLine);
+    }
+}
+
+static void
+rfbDepthGetSpans(DrawablePtr pDrawable, int wMax, DDXPointPtr ppt,
+		 int *pwidth, int nspans, char *pdstStart)
+{
+    switch (pDrawable->bitsPerPixel) {
+    case 8:
+	cfbGetSpans(pDrawable, wMax, ppt, pwidth, nspans, pdstStart);
+	break;
+    case 16:
+	cfb16GetSpans(pDrawable, wMax, ppt, pwidth, nspans, pdstStart);
+	break;
+    default:
+	(*rfbScreenGetSpans)(pDrawable, wMax, ppt, pwidth, nspans, pdstStart);
+    }
+}
+
+static Bool
+rfbDepthsInit(ScreenPtr pScreen)
+{
+    int win = cfbWindowPrivateIndex, gc = cfbGCPrivateIndex;
+
+    /* the 8- and 16-bit cfb's own state (their CopyPlane fallbacks and the
+       like), with the privates the screen's cfb already has */
+    if (!cfbAllocatePrivates(pScreen, &win, &gc) ||
+	!cfb16AllocatePrivates(pScreen, &win, &gc))
+	return FALSE;
+    rfbScreenCreateGC = pScreen->CreateGC;
+    rfbScreenGetImage = pScreen->GetImage;
+    rfbScreenGetSpans = pScreen->GetSpans;
+    pScreen->CreateGC = rfbDepthCreateGC;
+    pScreen->GetImage = rfbDepthGetImage;
+    pScreen->GetSpans = rfbDepthGetSpans;
+    return TRUE;
+}
 
 static Bool
 rfbScreenInit(index, pScreen, argc, argv)
@@ -490,6 +595,15 @@ rfbScreenInit(index, pScreen, argc, argv)
 	}
     }
 
+    if (prfb->bitsPerPixel == 32) {
+	int i;
+
+	/* the depths of the extra pixmap formats, with no visuals */
+	for (i = 0; i < sizeof rfbExtraDepths / sizeof rfbExtraDepths[0]; i++)
+	    if (rfbExtraDepths[i].depth != prfb->depth)
+		cfbSetVisualTypes(rfbExtraDepths[i].depth, 0, 8);
+    }
+
     switch (prfb->bitsPerPixel)
     {
     case 1:
@@ -513,6 +627,18 @@ rfbScreenInit(index, pScreen, argc, argv)
     }
 
     if (!ret) return FALSE;
+
+    if (prfb->bitsPerPixel == 32 && !rfbDepthsInit(pScreen))
+	return FALSE;
+
+#ifdef RENDER
+    {
+	extern Bool vncPictureInit(ScreenPtr);
+
+	if (!vncPictureInit(pScreen))
+	    return FALSE;
+    }
+#endif
 
     if (!AllocateGCPrivate(pScreen, rfbGCIndex, sizeof(rfbGCRec))) {
 	FatalError("rfbScreenInit: AllocateGCPrivate failed\n");

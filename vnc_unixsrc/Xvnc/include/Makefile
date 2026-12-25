@@ -1,4 +1,4 @@
-HDRS = DECkeysym.h HPkeysym.h Sunkeysym.h X.h XWDFile.h Xalloca.h Xatom.h Xfuncproto.h Xfuncs.h Xmd.h Xos.h Xos_r.h Xosdefs.h Xpoll.h Xproto.h Xprotostr.h Xthreads.h ap_keysym.h keysym.h keysymdef.h
+HDRS = Xdefs.h DECkeysym.h HPkeysym.h Sunkeysym.h X.h XWDFile.h Xalloca.h Xatom.h Xfuncproto.h Xfuncs.h Xmd.h Xos.h Xos_r.h Xosdefs.h Xpoll.h Xproto.h Xprotostr.h Xthreads.h ap_keysym.h keysym.h keysymdef.h
 X11HDRS = X11/cursorfont.h X11/Xcms.h X11/XKBlib.h X11/Xlib.h X11/Xlibint.h X11/Xlocale.h X11/Xresource.h X11/Xutil.h
 XAUHDRS = Xau/Xauth.h
 XDMCPHDRS = Xdmcp/Xdmcp.h

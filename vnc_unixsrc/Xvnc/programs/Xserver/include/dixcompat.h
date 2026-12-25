@@ -14,6 +14,27 @@
 #include "windowstr.h"
 #include "gcstruct.h"
 
+/* the bits a pixel of a pixmap depth takes (as cfb works it out) */
+#ifndef BitsPerPixel
+#include "servermd.h"
+#define BitsPerPixel(d) (\
+    PixmapWidthPaddingInfo[d].notPower2 ? \
+    (PixmapWidthPaddingInfo[d].bytesPerPixel * 8) : \
+    ((1 << PixmapWidthPaddingInfo[d].padBytesLog2) * 8 / \
+    (PixmapWidthPaddingInfo[d].padRoundUp+1)))
+#endif
+
+/* symbol visibility markers: everything is visible in this server */
+#ifndef _X_EXPORT
+#define _X_EXPORT
+#endif
+#ifndef _X_HIDDEN
+#define _X_HIDDEN
+#endif
+#ifndef _X_INLINE
+#define _X_INLINE __inline__
+#endif
+
 #define DixUnknownAccess	SecurityUnknownAccess
 #define DixReadAccess		SecurityReadAccess
 #define DixWriteAccess		SecurityWriteAccess
@@ -53,7 +74,8 @@ dixLookupDrawable(DrawablePtr *pDraw, XID id, ClientPtr client,
     d = (DrawablePtr) SecurityLookupIDByClass(client, id, RC_DRAWABLE, access);
     if (!d)
 	return (type == M_WINDOW) ? BadWindow : BadDrawable;
-    if (type != M_ANY && !((1 << d->type) & type))
+    /* (a type of 0 is any drawable, as M_ANY is) */
+    if (type != M_ANY && type != 0 && !((1 << d->type) & type))
 	return BadMatch;
     *pDraw = d;
     return Success;

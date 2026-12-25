@@ -10,9 +10,9 @@ endif
 # libvnc.a.  The relay itself (xpra.c, xpra_wire.c) does not: it is
 # xpra-relay.so, which Xvnc loads at start-up and loads again on SIGUSR2
 # (tightvncserver -reload).  See xpra_mod.h.
-SRCS = init.c sockets.c kbdptr.c cmap.c draw.c cutpaste.c dispcur.c sprite.c rfbserver.c translate.c httpd.c auth.c rre.c corre.c stats.c hextile.c zlib.c tight.c cursor.c xpra_core.c xpra_load.c
+SRCS = init.c sockets.c kbdptr.c cmap.c draw.c cutpaste.c dispcur.c sprite.c rfbserver.c translate.c httpd.c auth.c rre.c corre.c stats.c hextile.c zlib.c tight.c cursor.c xpra_core.c xpra_load.c vncpict.c
 OBJS = $(SRCS:.c=.o)
-INCS = -I. -I../../../../exports/include/X11 -I../../../../include/fonts -I../../cfb -I../../mfb -I../../mi -I../../include -I../../os -I../../../../../include -I../../../../exports/include
+INCS = -I. -I../../../../exports/include/X11 -I../../../../include/fonts -I../../cfb -I../../mfb -I../../mi -I../../include -I../../os -I../../../../../include -I../../../../exports/include -I../../render $(PIXMAN_CFLAGS)
 DEFS += -DDDXOSINIT -DSERVER_LOCK -DDDXOSFATALERROR -DDDXTIME -DPART_NET
 
 RELAY = xpra-relay.so
